@@ -1,0 +1,17 @@
+.venv/
+venv/
+**__pycache__/
+*.py[cod]
+.pytest_cache/
+logs/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local personal tooling
+Sync-TV-*.ps1
+Sync-TV-*.ba[t]

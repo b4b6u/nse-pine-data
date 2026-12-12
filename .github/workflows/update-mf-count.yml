@@ -1,0 +1,159 @@
+name: Update MF Scheme Count
+
+on:
+  schedule:
+    # 06:00 IST on the 12th, 16th and 20th (after Rupeevest's monthly refresh)
+    - cron: '30 0 12,16,20 * *'
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Parallel fetch workers"
+        required: false
+        default: "2"
+      limit:
+        description: "Only fetch the first N targeted symbols (0 = full run)"
+        required: false
+        default: "0"
+      backfill_min_months:
+        description: "Only re-fetch held symbols with fewer than N recorded months (0 = off)"
+        required: false
+        default: "0"
+      from_cache_only:
+        description: "Render from data/mf_history.json without downloading"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-mf-count
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Fetch MF scheme counts and regenerate Pine
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Record baseline ledger state
+        id: baseline
+        shell: bash
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COUNT=$(python -c "import json; print(len(json.load(open('data/mf_history.json'))['symbols']))")
+          echo "symbols=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Baseline data/mf_history.json: $COUNT held symbols at $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run MF fetcher
+        id: fetch
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          INPUT_WORKERS: ${{ inputs.workers }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_BACKFILL: ${{ inputs.backfill_min_months }}
+          INPUT_FROM_CACHE_ONLY: ${{ inputs.from_cache_only }}
+        run: |
+          ARGS=(--workers "${INPUT_WORKERS:-2}" --attempts 2 --max-passes 3)
+          python -u scripts/gen_mf_count.py --help >/dev/null  # sanity: CLI present
+          if [ "$INPUT_FROM_CACHE_ONLY" = "true" ]; then
+            ARGS+=(--from-cache-only)
+          else
+            if [ -n "$INPUT_LIMIT" ] && [ "$INPUT_LIMIT" != "0" ]; then
+              ARGS+=(--limit "$INPUT_LIMIT")
+            fi
+            if [ -n "$INPUT_BACKFILL" ] && [ "$INPUT_BACKFILL" != "0" ]; then
+              ARGS+=(--backfill-min-months "$INPUT_BACKFILL")
+            fi
+          fi
+          echo "Running: python -u scripts/gen_mf_count.py ${ARGS[*]}"
+          python -u scripts/gen_mf_count.py "${ARGS[@]}" 2>&1 | tee mf_run.log
+
+      - name: Protect progress and validate
+        id: protect
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          BASELINE_SYMBOLS: ${{ steps.baseline.outputs.symbols }}
+          FETCH_OUTCOME: ${{ steps.fetch.outcome }}
+        run: |
+          # 1. Keep data/mf_history.json only if it is valid JSON and did not shrink.
+          python - <<'PY'
+          import json, os, sys
+          baseline = int(os.environ.get("BASELINE_SYMBOLS") or 0)
+          ok = False
+          try:
+              data = json.load(open("data/mf_history.json", encoding="utf-8"))
+              count = len(data.get("symbols") or {})
+              ok = count >= baseline
+              print(f"ledger symbols: baseline={baseline} now={count} valid_and_not_shrunk={ok}")
+          except Exception as exc:
+              print(f"ledger invalid: {exc}")
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"data_ok={str(ok).lower()}\n")
+          PY
+          if [ "$(grep '^data_ok=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)" != "true" ]; then
+            echo "::warning::data/mf_history.json invalid or shrunk; restoring the committed version."
+            git checkout -- data/mf_history.json
+          fi
+
+          # 2. Keep the regenerated Pine only if the validation gate passes.
+          if python scripts/validate_outputs.py --target mf --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
+            echo "pine_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::MF Pine failed validation; restoring the previous good file (ledger progress kept if valid)."
+            echo "## ⚠️ MF Pine failed validation — previous good output restored" >> "$GITHUB_STEP_SUMMARY"
+            git checkout -- output/nse_mf_count.pine
+            echo "pine_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$FETCH_OUTCOME" != "success" ]; then
+            echo "## ⚠️ MF fetcher exited non-zero (outcome: $FETCH_OUTCOME); salvaged any valid ledger progress above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run tests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: pytest -q
+
+      - name: Commit and push if changed
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          CHANGED=$(git status --porcelain -- data/mf_history.json output/nse_mf_count.pine)
+          if [ -z "$CHANGED" ]; then
+            echo "No changes to data/mf_history.json or output/nse_mf_count.pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git add data/mf_history.json output/nse_mf_count.pine
+          IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
+          git commit -m "chore(mf): update MF scheme-count ledger and Pine ($IST) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying..." >&2
+            sleep 10
+          done
+          echo "Failed to push after 3 attempts." >&2
+          exit 1

@@ -1,0 +1,72 @@
+name: Update Circuit Limits
+
+on:
+  schedule:
+    # 19:00 IST, Monday-Friday (after NSE publishes sec_list.csv)
+    - cron: '30 13 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-circuits
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Regenerate circuit-limit Pine
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Regenerate circuit limits from NSE sec_list.csv
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python scripts/gen_circuits.py
+
+      - name: Validate circuits output and run tests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python scripts/validate_outputs.py --target circuits --markdown-summary >> "$GITHUB_STEP_SUMMARY"
+          pytest -q
+
+      - name: Commit and push if changed
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          CHANGED=$(git status --porcelain -- output/nse_circuit_limit.pine)
+          if [ -z "$CHANGED" ]; then
+            echo "No changes to output/nse_circuit_limit.pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git add output/nse_circuit_limit.pine
+          IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
+          git commit -m "chore(circuits): update circuit-limit Pine ($IST) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying..." >&2
+            sleep 10
+          done
+          echo "Failed to push after 3 attempts." >&2
+          exit 1

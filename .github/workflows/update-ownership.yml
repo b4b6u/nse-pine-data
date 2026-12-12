@@ -1,0 +1,144 @@
+name: Update Fund Ownership
+
+on:
+  schedule:
+    # 19:30 IST on the 22nd & 29th of Jan/Apr/Jul/Oct (after SEBI's 21-day SHP deadline)
+    - cron: '0 14 22,29 1,4,7,10 *'
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Only process the first N symbols (0 = all)"
+        required: false
+        default: "0"
+      workers:
+        description: "Parallel download workers"
+        required: false
+        default: "2"
+      refresh:
+        description: "Ignore the XBRL cache and re-download filings"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-ownership
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Fetch shareholding patterns and regenerate Pine
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Record baseline cache state
+        id: baseline
+        shell: bash
+        run: |
+          COUNT=$(python -c "import json; print(len(json.load(open('data/shp_cache.json'))))")
+          echo "symbols=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "Baseline data/shp_cache.json: $COUNT cached symbols at $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run ownership fetcher
+        id: fetch
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_WORKERS: ${{ inputs.workers }}
+          INPUT_REFRESH: ${{ inputs.refresh }}
+        run: |
+          ARGS=(--workers "${INPUT_WORKERS:-2}")
+          if [ -n "$INPUT_LIMIT" ] && [ "$INPUT_LIMIT" != "0" ]; then
+            ARGS+=(--limit "$INPUT_LIMIT")
+          fi
+          if [ "$INPUT_REFRESH" = "true" ]; then
+            ARGS+=(--refresh)
+          fi
+          echo "Running: python -u scripts/gen_ownership.py ${ARGS[*]}"
+          python -u scripts/gen_ownership.py "${ARGS[@]}" 2>&1 | tee ownership_run.log
+
+      - name: Protect progress and validate
+        id: protect
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          BASELINE_SYMBOLS: ${{ steps.baseline.outputs.symbols }}
+          FETCH_OUTCOME: ${{ steps.fetch.outcome }}
+        run: |
+          python - <<'PY'
+          import json, os
+          baseline = int(os.environ.get("BASELINE_SYMBOLS") or 0)
+          ok = False
+          try:
+              data = json.load(open("data/shp_cache.json", encoding="utf-8"))
+              count = len(data)
+              ok = count >= baseline
+              print(f"shp cache symbols: baseline={baseline} now={count} valid_and_not_shrunk={ok}")
+          except Exception as exc:
+              print(f"shp cache invalid: {exc}")
+          open(os.environ["GITHUB_OUTPUT"], "a").write(f"data_ok={str(ok).lower()}\n")
+          PY
+          if [ "$(grep '^data_ok=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)" != "true" ]; then
+            echo "::warning::data/shp_cache.json invalid or shrunk; restoring the committed version."
+            git checkout -- data/shp_cache.json
+          fi
+          if python scripts/validate_outputs.py --target ownership --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
+            echo "pine_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Ownership Pine failed validation; restoring the previous good file (cache progress kept if valid)."
+            echo "## ⚠️ Ownership Pine failed validation — previous good output restored" >> "$GITHUB_STEP_SUMMARY"
+            git checkout -- output/nse_fund_ownership.pine
+            echo "pine_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$FETCH_OUTCOME" != "success" ]; then
+            echo "## ⚠️ Ownership fetcher exited non-zero (outcome: $FETCH_OUTCOME); salvaged any valid cache progress above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run tests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: pytest -q
+
+      - name: Commit and push if changed
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          CHANGED=$(git status --porcelain -- data/shp_cache.json output/nse_fund_ownership.pine)
+          if [ -z "$CHANGED" ]; then
+            echo "No changes to data/shp_cache.json or output/nse_fund_ownership.pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git add data/shp_cache.json output/nse_fund_ownership.pine
+          IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
+          git commit -m "chore(ownership): update shareholding cache and Pine ($IST) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying..." >&2
+            sleep 10
+          done
+          echo "Failed to push after 3 attempts." >&2
+          exit 1
