@@ -86,8 +86,14 @@ def test_combined_defaults_and_input_names():
 def test_combined_forces_mf_vertical_when_stacked_or_unified():
     pine = _render()
     assert re.search(r'mfVert1 = stacked1 or mfLayoutMode == "Vertical"', pine)
-    assert "unified = displayMode == \"Unified Panel\"" in pine
-    assert pine.count("draw_mf_vertical") >= 3  # one call site per slot
+    assert "bool unified = displayMode == \"Unified Panel\"" in pine
+    # Rendering lives in functions; the global main body stays tiny (CE10295).
+    assert "f_renderMfVert(" in pine and "f_renderAnchorGroup(" in pine
+    assert pine.count("if barstate.islast") == 1
+    assert validate_outputs.count_main_body_statements(pine) <= 80
+    assert validate_outputs.find_global_large_literals(pine) == []
+    assert validate_outputs.find_overloaded_functions(pine) == []
+    assert validate_outputs.find_inline_title_violations(pine) == []
 
 
 def test_combined_embeds_mf_milestones_and_unheld_logic():
@@ -101,10 +107,11 @@ def test_combined_embeds_mf_milestones_and_unheld_logic():
     assert "Jul-26" in pine and "Oct-26" in pine
     # Unheld-but-valid NSE: no MF record, but membership comes from the
     # embedded circuit universe (no standalone SEC block is duplicated).
-    assert "AAAUNHELD," not in pine.split("MF_CHUNKS")[1].split("OW_CHUNKS")[0]
-    assert "SEC_CHUNKS" not in pine
-    assert "mfZero := mfShowZero and in_circuits(sym)" in pine
-    assert 'mfHeld ? mf_cell(mfPayload, idx) : mfZero ? "0" : "n/a"' in pine
+    mf_literals = "|".join(validate_outputs.function_literals(pine, "f_mf_part"))
+    assert "AAAUNHELD" not in mf_literals
+    assert "SEC_CHUNKS" not in pine and "SEC0" not in pine
+    assert 'mfZero := mfShowZero and f_lookupCircuit(selSym) != ""' in pine
+    assert 'held ? f_mfCell(payload, idx) : zero ? "0" : "n/a"' in pine
     assert "AAPL" not in pine
 
 
@@ -117,8 +124,9 @@ def test_combined_embeds_ownership_tenths_and_quarter():
 
 def test_combined_circuits_universe_and_counts():
     pine = _render()
-    for token in ("RELIANCE,", "TCS,", "INFY,", "HDFCBANK,", '"XYZNB"'):
-        assert token in pine
+    cir_literals = ",".join(validate_outputs.function_literals(pine, "f_cir_part"))
+    for token in ("RELIANCE", "TCS", "INFY", "HDFCBANK", "XYZNB"):
+        assert token in cir_literals
     assert "N2 = 1" in pine and "N20 = 4" in pine and "NNB = 1" in pine
 
 
@@ -243,3 +251,47 @@ def test_combined_main_end_to_end_offline(tmp_path):
     text = out.read_text(encoding="utf-8")
     assert text.startswith("//@version=6")
     assert "RELIANCE,658,653,672,665" in text
+
+
+def _decode_mf_records(pine: str) -> dict:
+    """Decode symbol -> [monthly cells] from f_mf_part* function literals."""
+    records = {}
+    for literal in validate_outputs.function_literals(pine, "f_mf_part"):
+        for record in literal.split(";"):
+            if "," in record:
+                symbol, cells = record.split(",", 1)
+                records[symbol] = cells.split(",")
+    return records
+
+
+def test_combined_milestones_decode_from_function_chunks():
+    records = _decode_mf_records(_render())
+    assert records["RELIANCE"] == ["658", "653", "672", "665"]
+    assert records["TCS"] == ["460", "456", "448", "466"]
+    assert records["INFY"] == ["612", "602", "594", "587"]
+    assert records["HDFCBANK"] == ["729", "730", "751", "748"]
+    assert records["SAKSOFT"] == ["0", "0", "1", "1"]
+    assert records["SKYWAYS"] == ["0", "17", "7", "7"]
+    assert "AAAUNHELD" not in records  # valid NSE (circuits) but unheld -> Pine "0"
+
+
+def test_combined_data_functions_hold_few_chunks_each():
+    pine = _render()
+    counts = {}
+    for kind, name, _lineno, line in validate_outputs._iter_scopes(pine):
+        if kind == "function" and name and "_part" in name:
+            counts[name] = counts.get(name, 0) + sum(
+                1
+                for literal in validate_outputs._LITERAL_RE.findall(line)
+                if len(literal) > 200
+            )
+    assert counts  # synthetic render still emits part functions
+    assert max(counts.values()) <= 6
+
+
+def test_combined_inline_titles_follow_cw10026_rule():
+    pine = _render()
+    assert 'colB2 = input.color(#F23645, "Bands (2 / 5 / 10 / 20 / NB)"' in pine
+    assert 'tooltip="5% circuit band"' in pine
+    assert 'colB5 = input.color(#FF9800, ""' in pine
+    assert validate_outputs.find_inline_title_violations(pine) == []

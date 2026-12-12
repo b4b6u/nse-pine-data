@@ -10,6 +10,11 @@ The bundled script embeds the Circuits band universe (~3,648 NSE symbols)
 and derives MF "valid NSE equity" membership from it, so the standalone MF
 script's separate unheld-ticker list (~20k chars) is not duplicated.
 
+All embedded data chunks live inside small lookup functions
+(``f_cir_partN`` / ``f_mf_partN`` / ``f_own_partN``, <= 6 chunks each) and all
+table rendering lives in ``f_render*`` functions, keeping the global main
+body tiny (TradingView CE10295 guard).
+
 Usage::
 
     python scripts/gen_combined.py [--out output/nse_all_in_one.pine]
@@ -41,15 +46,9 @@ DEFAULT_SHP_CACHE = PROJECT_ROOT / "data" / "shp_cache.json"
 
 MAX_PINE_CHARS = 150_000
 MAX_CHUNK_CHARS = 2_500
+CHUNKS_PER_FUNCTION = 6
 
 BAND_ORDER = ("2%", "5%", "10%", "20%", "No Band")
-BAND_VARS = {
-    "2%": "CIR_B2",
-    "5%": "CIR_B5",
-    "10%": "CIR_B10",
-    "20%": "CIR_B20",
-    "No Band": "CIR_BNB",
-}
 # Standalone circuit-limit Pine variable names (for the fallback parser).
 STANDALONE_BAND_VARS = {
     "CH_B2": "2%",
@@ -145,12 +144,8 @@ def ownership_rows(cache: dict) -> Tuple[List[Tuple[str, int, int, int]], str]:
     return rows, quarter
 
 
-def _array_block(name: str, chunks: Sequence[str]) -> str:
-    return gen_mf_count._array_block(name, chunks)
-
-
 # --------------------------------------------------------------------------- #
-# Pine template
+# Pine template — everything heavy lives in functions (CE10295 guard)
 # --------------------------------------------------------------------------- #
 
 PINE_TEMPLATE = r"""//@version=6
@@ -184,11 +179,11 @@ grpCir = "Circuit Limit"
 cirPos = input.string("Top Right", "Position", options=["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], active=(showCircuits and displayMode == "Separate Tables"), group=grpCir)
 cirShowHeader = input.bool(false, "Show header banner", active=showCircuits, group=grpCir)
 cirShowBreakdown = input.bool(false, "Show band breakdown counts", active=showCircuits, group=grpCir)
-colB2 = input.color(#F23645, "2% band", inline="cirBands", active=showCircuits, group=grpCir)
-colB5 = input.color(#FF9800, "5% band", inline="cirBands", active=showCircuits, group=grpCir)
-colB10 = input.color(#FDD835, "10% band", inline="cirBands", active=showCircuits, group=grpCir)
-colB20 = input.color(#26A69A, "20% band", inline="cirBands", active=showCircuits, group=grpCir)
-colBNB = input.color(#787B86, "No band", inline="cirBands", active=showCircuits, group=grpCir)
+colB2 = input.color(#F23645, "Bands (2 / 5 / 10 / 20 / NB)", inline="cirBands", tooltip="2% circuit band", active=showCircuits, group=grpCir)
+colB5 = input.color(#FF9800, "", inline="cirBands", tooltip="5% circuit band", active=showCircuits, group=grpCir)
+colB10 = input.color(#FDD835, "", inline="cirBands", tooltip="10% circuit band", active=showCircuits, group=grpCir)
+colB20 = input.color(#26A69A, "", inline="cirBands", tooltip="20% circuit band", active=showCircuits, group=grpCir)
+colBNB = input.color(#787B86, "", inline="cirBands", tooltip="No band", active=showCircuits, group=grpCir)
 
 grpMf = "MF Scheme Count"
 mfPos = input.string("Bottom Right", "Position", options=["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Center", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], active=(showMf and displayMode == "Separate Tables"), group=grpMf)
@@ -217,8 +212,17 @@ OWN_UPDATED = "__GENERATED__"
 N_MONTHS = __N_MONTHS__
 MONTH_LABELS = __MONTH_LABELS__
 
-// --------------------- Helpers --------------------------------------------
-pos_of(name) =>
+// --------------------------- Tables ---------------------------------------
+var table tbl1 = na
+var table tbl2 = na
+var table tbl3 = na
+
+// ==========================================================================
+//          All data chunks and rendering live in functions below (CE10295)
+// ==========================================================================
+
+// --------------------------- Small helpers --------------------------------
+f_posOf(name) =>
     switch name
         "Top Left" => position.top_left
         "Top Center" => position.top_center
@@ -230,35 +234,26 @@ pos_of(name) =>
         "Bottom Center" => position.bottom_center
         => position.bottom_right
 
-tblSize = switch sizeIn
-    "Tiny" => size.tiny
-    "Normal" => size.normal
-    "Large" => size.large
-    => size.small
+f_tblSize() =>
+    switch sizeIn
+        "Tiny" => size.tiny
+        "Normal" => size.normal
+        "Large" => size.large
+        => size.small
 
-chartSym = str.upper(str.replace(str.replace(syminfo.ticker, ".NS", ""), "NSE:", ""))
-overrideSym = str.upper(str.trim(symIn))
-sym = overrideSym != "" ? overrideSym : chartSym
+f_findInList(sym, chunk) =>
+    str.contains("," + chunk + ",", "," + sym + ",")
 
-// --------------------------- Embedded data --------------------------------
-__CIRCUITS_BLOCK__
-__MF_BLOCK__
-__OWNERSHIP_BLOCK__
+f_findRecord(sym, chunk) =>
+    string payload = ""
+    string[] tokens = str.split(chunk, ";")
+    for j = 0 to array.size(tokens) - 1
+        string token = array.get(tokens, j)
+        if str.startswith(token, sym + ",")
+            payload := str.substring(token, str.length(sym) + 1, str.length(token))
+    payload
 
-// --------------------------- Lookups --------------------------------------
-in_chunks(array<string> chunks, string needle) =>
-    bool hit = false
-    int n = array.size(chunks)
-    if n > 0
-        for i = 0 to n - 1
-            if not hit and str.contains("," + array.get(chunks, i) + ",", "," + needle + ",")
-                hit := true
-    hit
-
-band_of(string s) =>
-    in_chunks(CIR_B2, s) ? "2%" : in_chunks(CIR_B5, s) ? "5%" : in_chunks(CIR_B10, s) ? "10%" : in_chunks(CIR_B20, s) ? "20%" : in_chunks(CIR_BNB, s) ? "No Band" : "n/a"
-
-band_color(string b) =>
+f_bandColor(b) =>
     switch b
         "2%" => colB2
         "5%" => colB5
@@ -267,23 +262,10 @@ band_color(string b) =>
         "No Band" => colBNB
         => textIn
 
-in_circuits(string s) =>
-    in_chunks(CIR_B2, s) or in_chunks(CIR_B5, s) or in_chunks(CIR_B10, s) or in_chunks(CIR_B20, s) or in_chunks(CIR_BNB, s)
+f_monthTxt(idx) =>
+    array.size(MONTH_LABELS) > idx ? array.get(MONTH_LABELS, idx) : "-"
 
-read_rec(array<string> chunks, string s) =>
-    string payload = ""
-    int n = array.size(chunks)
-    if n > 0
-        for i = 0 to n - 1
-            if str.length(payload) == 0
-                string[] tokens = str.split(array.get(chunks, i), ";")
-                for j = 0 to array.size(tokens) - 1
-                    string token = array.get(tokens, j)
-                    if str.startswith(token, s + ",")
-                        payload := str.substring(token, str.length(s) + 1, str.length(token))
-    payload
-
-mf_cell(string payload, int idx) =>
+f_mfCell(payload, idx) =>
     string cell = "-"
     if str.length(payload) > 0
         string[] parts = str.split(payload, ",")
@@ -291,194 +273,241 @@ mf_cell(string payload, int idx) =>
             cell := array.get(parts, idx)
     cell == "-" ? "—" : cell
 
-mf_num(string payload, int idx) =>
+f_mfNum(payload, idx) =>
     float result = na
-    string cell = mf_cell(payload, idx)
+    string cell = f_mfCell(payload, idx)
     if cell != "—"
         result := str.tonumber(cell)
     result
 
-own_field(string payload, int index) =>
-    float result = na
-    if str.length(payload) > 0
-        string[] parts = str.split(payload, ",")
-        if array.size(parts) > index
-            float raw = str.tonumber(array.get(parts, index))
-            if not na(raw) and raw >= 0
-                result := raw / 10.0
-    result
+f_mfValueTxt(payload, held, zero, idx) =>
+    held ? f_mfCell(payload, idx) : zero ? "0" : "n/a"
 
-pct_txt(float value) =>
-    na(value) ? "n/a" : str.tostring(value, "#.0") + "%"
-
-month_txt(int idx) =>
-    array.size(MONTH_LABELS) > idx ? array.get(MONTH_LABELS, idx) : "-"
-
-// Lookup results, filled inside barstate.islast only for enabled modules.
-var string cirBandTxt = "n/a"
-var string mfPayload = ""
-var bool mfHeld = false
-var bool mfZero = false
-var string ownPayload = ""
-
-// --------------------------- Draw helpers ---------------------------------
-divider(tbl, r, cols, label) =>
-    table.cell(tbl, 0, r, label, text_color=textIn, text_size=tblSize, bgcolor=headerBgIn, text_halign=text.align_center, text_formatting=text.format_bold)
-    if cols > 1
-        table.merge_cells(tbl, 0, r, cols - 1, r)
-    r + 1
-
-draw_circuits(tbl, r, hdr, brd) =>
-    int row = r
-    if hdr
-        table.cell(tbl, 0, row, "NSE CIRCUIT LIMIT", text_color=color.white, text_size=tblSize, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
-        table.merge_cells(tbl, 0, row, 1, row)
-        row += 1
-    table.cell(tbl, 0, row, "Symbol", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, sym, text_color=color.white, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Circuit band", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, cirBandTxt, text_color=color.white, text_size=tblSize, bgcolor=color.new(band_color(cirBandTxt), 20), text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Updated (IST)", text_color=mutedIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, UPDATED_IST, text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    if brd
-        table.cell(tbl, 0, row, "2% band", text_color=colB2, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, row, str.tostring(N2) + " syms", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-        row += 1
-        table.cell(tbl, 0, row, "5% band", text_color=colB5, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, row, str.tostring(N5) + " syms", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-        row += 1
-        table.cell(tbl, 0, row, "10% band", text_color=colB10, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, row, str.tostring(N10) + " syms", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-        row += 1
-        table.cell(tbl, 0, row, "20% band", text_color=colB20, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, row, str.tostring(N20) + " syms", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-        row += 1
-        table.cell(tbl, 0, row, "No band", text_color=colBNB, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, row, str.tostring(NNB) + " syms", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-        row += 1
-    row
-
-mf_value_txt(int idx) =>
-    mfHeld ? mf_cell(mfPayload, idx) : mfZero ? "0" : "n/a"
-
-mf_value_col(int idx) =>
+f_mfValueCol(payload, held, idx) =>
     color result = textIn
-    if mfHeld and mfColorTrend
-        float cur = mf_num(mfPayload, idx)
-        float prev = idx > 0 ? mf_num(mfPayload, idx - 1) : na
+    if held and mfColorTrend
+        float cur = f_mfNum(payload, idx)
+        float prev = idx > 0 ? f_mfNum(payload, idx - 1) : na
         if not na(cur) and not na(prev)
             result := cur > prev ? trendUpIn : cur < prev ? trendDownIn : textIn
     result
 
-draw_mf_vertical(tbl, r, hdr, startIdx, shown) =>
-    int row = r
-    if hdr
-        table.cell(tbl, 0, row, "MF SCHEME COUNT", text_color=color.white, text_size=tblSize, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
-        table.merge_cells(tbl, 0, row, 1, row)
-        row += 1
-    table.cell(tbl, 0, row, "Symbol", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, sym, text_color=color.white, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    for k = 0 to shown - 1
-        int idx = startIdx + shown - 1 - k
-        table.cell(tbl, 0, row, month_txt(idx), text_color=mutedIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, row, mf_value_txt(idx), text_color=mf_value_col(idx), text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-        row += 1
-    row
+f_ownField(payload, idx) =>
+    float result = na
+    if str.length(payload) > 0
+        string[] parts = str.split(payload, ",")
+        if array.size(parts) > idx
+            float raw = str.tonumber(array.get(parts, idx))
+            if not na(raw) and raw >= 0
+                result := raw / 10.0
+    result
 
-draw_mf_horizontal(tbl, r, hdr, startIdx, shown) =>
-    int row = r
-    if hdr
-        table.cell(tbl, 0, row, "MF SCHEME COUNT", text_color=color.white, text_size=tblSize, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
-        if shown > 0
-            table.merge_cells(tbl, 0, row, shown, row)
-        row += 1
-    table.cell(tbl, 0, row, "Symbol", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    for k = 0 to shown - 1
-        int idx = startIdx + k
-        table.cell(tbl, 1 + k, row, month_txt(idx), text_color=mutedIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_center)
-    row += 1
-    table.cell(tbl, 0, row, sym, text_color=color.white, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    for k = 0 to shown - 1
-        int idx = startIdx + k
-        table.cell(tbl, 1 + k, row, mf_value_txt(idx), text_color=mf_value_col(idx), text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
+f_pctTxt(value) =>
+    na(value) ? "n/a" : str.tostring(value, "#.0") + "%"
+
+// --------------------------- Embedded data (in functions) -----------------
+__CIRCUITS_FUNCS__
+
+__MF_FUNCS__
+
+__OWN_FUNCS__
+
+// --------------------------- Renderers (functions) ------------------------
+f_divider(tbl, row, cols, label) =>
+    sz = f_tblSize()
+    table.cell(tbl, 0, row, label, text_color=textIn, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_center, text_formatting=text.format_bold)
+    if cols > 1
+        table.merge_cells(tbl, 0, row, cols - 1, row)
     row + 1
 
-draw_ownership(tbl, r, hdr) =>
-    int row = r
-    float ownPromoter = own_field(ownPayload, 0)
-    float ownFii = own_field(ownPayload, 1)
-    float ownDii = own_field(ownPayload, 2)
+f_renderCircuits(tbl, row, hdr, brd, bandTxt, selSym) =>
+    sz = f_tblSize()
+    int r = row
+    if hdr
+        table.cell(tbl, 0, r, "NSE CIRCUIT LIMIT", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        table.merge_cells(tbl, 0, r, 1, r)
+        r += 1
+    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Circuit band", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, bandTxt, text_color=color.white, text_size=sz, bgcolor=color.new(f_bandColor(bandTxt), 20), text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Updated (IST)", text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, UPDATED_IST, text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    if brd
+        table.cell(tbl, 0, r, "2% band", text_color=colB2, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+        table.cell(tbl, 1, r, str.tostring(N2) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        r += 1
+        table.cell(tbl, 0, r, "5% band", text_color=colB5, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+        table.cell(tbl, 1, r, str.tostring(N5) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        r += 1
+        table.cell(tbl, 0, r, "10% band", text_color=colB10, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+        table.cell(tbl, 1, r, str.tostring(N10) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        r += 1
+        table.cell(tbl, 0, r, "20% band", text_color=colB20, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+        table.cell(tbl, 1, r, str.tostring(N20) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        r += 1
+        table.cell(tbl, 0, r, "No band", text_color=colBNB, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+        table.cell(tbl, 1, r, str.tostring(NNB) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        r += 1
+    r
+
+f_renderMfVert(tbl, row, hdr, startIdx, shown, selSym, payload, held, zero) =>
+    sz = f_tblSize()
+    int r = row
+    if hdr
+        table.cell(tbl, 0, r, "MF SCHEME COUNT", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        table.merge_cells(tbl, 0, r, 1, r)
+        r += 1
+    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    for k = 0 to shown - 1
+        int idx = startIdx + shown - 1 - k
+        table.cell(tbl, 0, r, f_monthTxt(idx), text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+        table.cell(tbl, 1, r, f_mfValueTxt(payload, held, zero, idx), text_color=f_mfValueCol(payload, held, idx), text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        r += 1
+    r
+
+f_renderMfHoriz(tbl, row, hdr, startIdx, shown, selSym, payload, held, zero) =>
+    sz = f_tblSize()
+    int r = row
+    if hdr
+        table.cell(tbl, 0, r, "MF SCHEME COUNT", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        if shown > 0
+            table.merge_cells(tbl, 0, r, shown, r)
+        r += 1
+    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    for k = 0 to shown - 1
+        int idx = startIdx + k
+        table.cell(tbl, 1 + k, r, f_monthTxt(idx), text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_center)
+    r += 1
+    table.cell(tbl, 0, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    for k = 0 to shown - 1
+        int idx = startIdx + k
+        table.cell(tbl, 1 + k, r, f_mfValueTxt(payload, held, zero, idx), text_color=f_mfValueCol(payload, held, idx), text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r + 1
+
+f_renderOwnership(tbl, row, hdr, selSym, payload) =>
+    sz = f_tblSize()
+    int r = row
+    float ownPromoter = f_ownField(payload, 0)
+    float ownFii = f_ownField(payload, 1)
+    float ownDii = f_ownField(payload, 2)
     float ownPublic = na(ownPromoter) ? na : 100.0 - ownPromoter
     float ownOther = (na(ownPublic) or na(ownFii) or na(ownDii)) ? na : ownPublic - ownFii - ownDii
     color promoterCol = na(ownPromoter) ? textIn : ownPromoter >= 50 ? ownGoodIn : ownWarnIn
     if hdr
-        table.cell(tbl, 0, row, "NSE FUND OWNERSHIP", text_color=color.white, text_size=tblSize, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
-        table.merge_cells(tbl, 0, row, 1, row)
-        row += 1
-    table.cell(tbl, 0, row, "Symbol", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, sym, text_color=color.white, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Quarter", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, OWN_QTR, text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Promoter", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, pct_txt(ownPromoter), text_color=promoterCol, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "FII / FPI", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, pct_txt(ownFii), text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "DII / MF", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, pct_txt(ownDii), text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Public", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, pct_txt(ownPublic), text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Other public", text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, pct_txt(ownOther), text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row += 1
-    table.cell(tbl, 0, row, "Updated (IST)", text_color=mutedIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, row, OWN_UPDATED, text_color=textIn, text_size=tblSize, bgcolor=bgIn, text_halign=text.align_right)
-    row + 1
+        table.cell(tbl, 0, r, "NSE FUND OWNERSHIP", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        table.merge_cells(tbl, 0, r, 1, r)
+        r += 1
+    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Quarter", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, OWN_QTR, text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Promoter", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, f_pctTxt(ownPromoter), text_color=promoterCol, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "FII / FPI", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, f_pctTxt(ownFii), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "DII / MF", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, f_pctTxt(ownDii), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Public", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, f_pctTxt(ownPublic), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Other public", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, f_pctTxt(ownOther), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r += 1
+    table.cell(tbl, 0, r, "Updated (IST)", text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    table.cell(tbl, 1, r, OWN_UPDATED, text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    r + 1
 
-// --------------------------- Tables ---------------------------------------
-var table tbl1 = na
-var table tbl2 = na
-var table tbl3 = na
+f_renderAnchorGroup(posStr, cols, rows, incCir, incMf, incOwn, stacked, mfVert, selSym, cirBandTxt, mfPayload, mfHeld, mfZero, mfStart, mfShown, ownPayload) =>
+    table tbl = table.new(f_posOf(posStr), math.max(cols, 1), math.max(rows, 1), bgcolor=bgIn, border_color=borderIn, border_width=1)
+    int r = 0
+    if incCir
+        if stacked
+            r := f_divider(tbl, r, cols, "CIRCUIT LIMIT")
+        r := f_renderCircuits(tbl, r, stacked ? false : cirShowHeader, cirShowBreakdown, cirBandTxt, selSym)
+    if incMf
+        if stacked
+            r := f_divider(tbl, r, cols, "MF SCHEMES")
+        if mfVert
+            r := f_renderMfVert(tbl, r, stacked ? false : mfShowHeader, mfStart, mfShown, selSym, mfPayload, mfHeld, mfZero)
+        else
+            r := f_renderMfHoriz(tbl, r, stacked ? false : mfShowHeader, mfStart, mfShown, selSym, mfPayload, mfHeld, mfZero)
+    if incOwn
+        if stacked
+            r := f_divider(tbl, r, cols, "FUND OWNERSHIP")
+        r := f_renderOwnership(tbl, r, not stacked, selSym, ownPayload)
+    tbl
 
-if barstate.islast
+f_runLastBar(overrideSym) =>
+    string chartSym = str.upper(str.replace(str.replace(syminfo.ticker, ".NS", ""), "NSE:", ""))
+    string trimmed = str.upper(str.trim(overrideSym))
+    string selSym = trimmed != "" ? trimmed : chartSym
+    string cirBandTxt = "n/a"
+    string mfPayload = ""
+    string ownPayload = ""
+    bool mfHeld = false
+    bool mfZero = false
     if showCircuits
-        cirBandTxt := band_of(sym)
+        cirBandTxt := f_lookupCircuit(selSym)
     if showMf
-        mfPayload := read_rec(MF_CHUNKS, sym)
+        mfPayload := f_lookupMf(selSym)
         mfHeld := str.length(mfPayload) > 0
-        mfZero := mfShowZero and in_circuits(sym)
+        mfZero := mfShowZero and f_lookupCircuit(selSym) != ""
     if showOwnership
-        ownPayload := read_rec(OW_CHUNKS, sym)
+        ownPayload := f_lookupOwn(selSym)
+    int shown = math.min(math.max(mfMonthsToShow, 0), N_MONTHS)
+    int startIdx = N_MONTHS - shown
+    bool unified = displayMode == "Unified Panel"
+    string aCir = unified ? unifiedPos : cirPos
+    string aMf = unified ? unifiedPos : mfPos
+    string aOwn = unified ? unifiedPos : ownPos
+    string slot1Anchor = showCircuits ? aCir : showMf ? aMf : showOwnership ? aOwn : ""
+    bool in1Cir = showCircuits and aCir == slot1Anchor
+    bool in1Mf = showMf and aMf == slot1Anchor
+    bool in1Own = showOwnership and aOwn == slot1Anchor
+    string slot2Anchor = (showMf and not in1Mf) ? aMf : (showOwnership and not in1Own) ? aOwn : ""
+    bool in2Cir = showCircuits and aCir == slot2Anchor and not in1Cir
+    bool in2Mf = showMf and aMf == slot2Anchor and not in1Mf
+    bool in2Own = showOwnership and aOwn == slot2Anchor and not in1Own
+    string slot3Anchor = (showOwnership and not in1Own and not in2Own) ? aOwn : ""
+    bool in3Own = showOwnership and aOwn == slot3Anchor and not in1Own and not in2Own
+    table t1 = na
+    table t2 = na
+    table t3 = na
+    if slot1Anchor != ""
+        bool stacked1 = unified or ((in1Cir ? 1 : 0) + (in1Mf ? 1 : 0) + (in1Own ? 1 : 0) > 1)
+        bool mfVert1 = stacked1 or mfLayoutMode == "Vertical"
+        int cols1 = in1Mf and not mfVert1 ? shown + 1 : 2
+        int cirRows1 = in1Cir ? (stacked1 ? 1 : 0) + (stacked1 ? 0 : (cirShowHeader ? 1 : 0)) + 3 + (cirShowBreakdown ? 5 : 0) : 0
+        int mfRows1 = in1Mf ? (stacked1 ? 1 : 0) + (stacked1 ? 0 : (mfShowHeader ? 1 : 0)) + (mfVert1 ? 1 + shown : 2) : 0
+        int ownRows1 = in1Own ? 9 : 0
+        t1 := f_renderAnchorGroup(slot1Anchor, cols1, cirRows1 + mfRows1 + ownRows1, in1Cir, in1Mf, in1Own, stacked1, mfVert1, selSym, cirBandTxt, mfPayload, mfHeld, mfZero, startIdx, shown, ownPayload)
+    if slot2Anchor != ""
+        bool stacked2 = unified or ((in2Cir ? 1 : 0) + (in2Mf ? 1 : 0) + (in2Own ? 1 : 0) > 1)
+        bool mfVert2 = stacked2 or mfLayoutMode == "Vertical"
+        int cols2 = in2Mf and not mfVert2 ? shown + 1 : 2
+        int cirRows2 = in2Cir ? (stacked2 ? 1 : 0) + (stacked2 ? 0 : (cirShowHeader ? 1 : 0)) + 3 + (cirShowBreakdown ? 5 : 0) : 0
+        int mfRows2 = in2Mf ? (stacked2 ? 1 : 0) + (stacked2 ? 0 : (mfShowHeader ? 1 : 0)) + (mfVert2 ? 1 + shown : 2) : 0
+        int ownRows2 = in2Own ? 9 : 0
+        t2 := f_renderAnchorGroup(slot2Anchor, cols2, cirRows2 + mfRows2 + ownRows2, in2Cir, in2Mf, in2Own, stacked2, mfVert2, selSym, cirBandTxt, mfPayload, mfHeld, mfZero, startIdx, shown, ownPayload)
+    if slot3Anchor != ""
+        bool stacked3 = unified or (in3Own ? 1 : 0) > 1
+        bool mfVert3 = stacked3 or mfLayoutMode == "Vertical"
+        t3 := f_renderAnchorGroup(slot3Anchor, 2, 9, false, false, in3Own, stacked3, mfVert3, selSym, cirBandTxt, mfPayload, mfHeld, mfZero, startIdx, shown, ownPayload)
+    [t1, t2, t3]
 
-    unified = displayMode == "Unified Panel"
-    aCir = unified ? unifiedPos : cirPos
-    aMf = unified ? unifiedPos : mfPos
-    aOwn = unified ? unifiedPos : ownPos
-    shown = math.min(math.max(mfMonthsToShow, 0), N_MONTHS)
-    startIdx = N_MONTHS - shown
-
-    slot1Anchor = showCircuits ? aCir : showMf ? aMf : showOwnership ? aOwn : ""
-    in1Cir = showCircuits and aCir == slot1Anchor
-    in1Mf = showMf and aMf == slot1Anchor
-    in1Own = showOwnership and aOwn == slot1Anchor
-    slot2Anchor = (showMf and not in1Mf) ? aMf : (showOwnership and not in1Own) ? aOwn : ""
-    in2Cir = showCircuits and aCir == slot2Anchor and not in1Cir
-    in2Mf = showMf and aMf == slot2Anchor and not in1Mf
-    in2Own = showOwnership and aOwn == slot2Anchor and not in1Own
-    slot3Anchor = (showOwnership and not in1Own and not in2Own) ? aOwn : ""
-    in3Cir = false
-    in3Mf = false
-    in3Own = showOwnership and aOwn == slot3Anchor and not in1Own and not in2Own
-
+// --------------------------- Main (tiny) ----------------------------------
+if barstate.islast
     if not na(tbl1)
         table.delete(tbl1)
         tbl1 := na
@@ -488,42 +517,69 @@ if barstate.islast
     if not na(tbl3)
         table.delete(tbl3)
         tbl3 := na
-
-__SLOTS__
+    [newTbl1, newTbl2, newTbl3] = f_runLastBar(symIn)
+    tbl1 := newTbl1
+    tbl2 := newTbl2
+    tbl3 := newTbl3
 """
 
 
-def _slot_code(slot: int) -> str:
-    """Pine block rendering one anchor slot (1..3); modules in cir/mf/own order."""
-    i = slot
-    lines = [
-        f'    if slot{i}Anchor != ""',
-        f'        stacked{i} = unified or ((in{i}Cir ? 1 : 0) + (in{i}Mf ? 1 : 0) + (in{i}Own ? 1 : 0) > 1)',
-        f'        mfVert{i} = stacked{i} or mfLayoutMode == "Vertical"',
-        f'        cols{i} = in{i}Mf and not mfVert{i} ? shown + 1 : 2',
-        f'        cirRows{i} = in{i}Cir ? (stacked{i} ? 1 : 0) + (stacked{i} ? 0 : (cirShowHeader ? 1 : 0)) + 3 + (cirShowBreakdown ? 5 : 0) : 0',
-        f'        mfRows{i} = in{i}Mf ? (stacked{i} ? 1 : 0) + (stacked{i} ? 0 : (mfShowHeader ? 1 : 0)) + (mfVert{i} ? 1 + shown : 2) : 0',
-        f'        ownRows{i} = in{i}Own ? 9 : 0',
-        f'        totalRows{i} = cirRows{i} + mfRows{i} + ownRows{i}',
-        f'        tbl{i} := table.new(pos_of(slot{i}Anchor), math.max(cols{i}, 1), math.max(totalRows{i}, 1), bgcolor=bgIn, border_color=borderIn, border_width=1)',
-        f'        r{i} = 0',
-        f'        if in{i}Cir',
-        f'            if stacked{i}',
-        f'                r{i} := divider(tbl{i}, r{i}, cols{i}, "CIRCUIT LIMIT")',
-        f'            r{i} := draw_circuits(tbl{i}, r{i}, stacked{i} ? false : cirShowHeader, cirShowBreakdown)',
-        f'        if in{i}Mf',
-        f'            if stacked{i}',
-        f'                r{i} := divider(tbl{i}, r{i}, cols{i}, "MF SCHEMES")',
-        f'            if mfVert{i}',
-        f'                r{i} := draw_mf_vertical(tbl{i}, r{i}, stacked{i} ? false : mfShowHeader, startIdx, shown)',
-        f'            else',
-        f'                r{i} := draw_mf_horizontal(tbl{i}, r{i}, stacked{i} ? false : mfShowHeader, startIdx, shown)',
-        f'        if in{i}Own',
-        f'            if stacked{i}',
-        f'                r{i} := divider(tbl{i}, r{i}, cols{i}, "FUND OWNERSHIP")',
-        f'            r{i} := draw_ownership(tbl{i}, r{i}, not stacked{i})',
-    ]
-    return "\n".join(lines)
+def _chunks_of(items: Sequence, per: int = CHUNKS_PER_FUNCTION) -> List[List]:
+    groups = [list(items[i : i + per]) for i in range(0, len(items), per)]
+    return groups or [[]]
+
+
+def _circuit_funcs(bands: Dict[str, List[str]], limit: int) -> str:
+    """``f_cir_partN`` functions (<=6 chunks each) + ``f_lookupCircuit``."""
+    flat: List[Tuple[str, str]] = []
+    for label in BAND_ORDER:
+        for chunk in gen_circuits.build_chunks(sorted(bands.get(label, [])), limit):
+            flat.append((label, chunk))
+    out: List[str] = []
+    for index, group in enumerate(_chunks_of(flat), start=1):
+        lines = [f"f_cir_part{index}(sym) =>", '    string found = ""']
+        for label, chunk in group:
+            lines += [
+                '    if found == ""',
+                f'        if f_findInList(sym, "{chunk}")',
+                f'            found := "{label}"',
+            ]
+        lines.append("    found")
+        out.append("\n".join(lines))
+    parts = len(_chunks_of(flat))
+    lines = ["f_lookupCircuit(sym) =>", f"    string band = f_cir_part1(sym)"]
+    for index in range(2, parts + 1):
+        lines += [
+            '    if band == ""',
+            f"        band := f_cir_part{index}(sym)",
+        ]
+    lines.append("    band")
+    out.append("\n".join(lines))
+    return "\n\n".join(out)
+
+
+def _record_funcs(prefix: str, lookup: str, chunks: Sequence[str]) -> str:
+    """``f_<prefix>_partN`` functions (<=6 chunks each) + orchestrator."""
+    out: List[str] = []
+    for index, group in enumerate(_chunks_of(list(chunks)), start=1):
+        lines = [f"f_{prefix}_part{index}(sym) =>", '    string payload = ""']
+        for chunk in group:
+            lines += [
+                '    if payload == ""',
+                f'        payload := f_findRecord(sym, "{chunk}")',
+            ]
+        lines.append("    payload")
+        out.append("\n".join(lines))
+    parts = len(_chunks_of(list(chunks)))
+    lines = [f"{lookup}(sym) =>", f"    string payload = f_{prefix}_part1(sym)"]
+    for index in range(2, parts + 1):
+        lines += [
+            '    if payload == ""',
+            f"        payload := f_{prefix}_part{index}(sym)",
+        ]
+    lines.append("    payload")
+    out.append("\n".join(lines))
+    return "\n\n".join(out)
 
 
 def render_pine(
@@ -538,12 +594,6 @@ def render_pine(
     mf_chunks = gen_mf_count.build_chunks(mf_records(mf_ledger, months), limit)
     own_rows, own_quarter = ownership_rows(own_cache)
     own_chunks = gen_ownership.build_payload_chunks(own_rows, limit)
-
-    circuit_parts = []
-    for label in BAND_ORDER:
-        chunks = gen_circuits.build_chunks(sorted(bands.get(label, [])), limit)
-        circuit_parts.append(_array_block(BAND_VARS[label], chunks))
-    circuits_block = "\n".join(circuit_parts)
 
     month_labels = (
         "array.from({})".format(
@@ -565,10 +615,9 @@ def render_pine(
         .replace("__GENERATED__", gen_mf_count.stamp(generated_ist))
         .replace("__N_MONTHS__", str(len(months)))
         .replace("__MONTH_LABELS__", month_labels)
-        .replace("__CIRCUITS_BLOCK__", circuits_block)
-        .replace("__MF_BLOCK__", _array_block("MF_CHUNKS", mf_chunks))
-        .replace("__OWNERSHIP_BLOCK__", _array_block("OW_CHUNKS", own_chunks))
-        .replace("__SLOTS__", "\n\n".join(_slot_code(i) for i in (1, 2, 3)))
+        .replace("__CIRCUITS_FUNCS__", _circuit_funcs(bands, limit))
+        .replace("__MF_FUNCS__", _record_funcs("mf", "f_lookupMf", mf_chunks))
+        .replace("__OWN_FUNCS__", _record_funcs("own", "f_lookupOwn", own_chunks))
     )
     stats = {
         "circuits": sum(counts.values()),

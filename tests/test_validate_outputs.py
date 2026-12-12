@@ -170,3 +170,43 @@ def test_main_exit_codes_and_markdown(tmp_path, capsys):
         )
         == 1
     )
+
+
+def test_inline_title_guard_catches_cw10026_violations():
+    bad = (
+        "//@version=6\n"
+        'indicator("t", overlay=true)\n'
+        'a = input.color(#111111, "Bands", inline="g")\n'
+        'b = input.color(#222222, "5% band", inline="g")\n'
+        'c = input.color(#333333, "", inline="g", tooltip="10% band")\n'
+        'd = input.color(#444444, "Other", inline="h")\n'
+    )
+    assert validate_outputs.find_inline_title_violations(bad) == [4]
+
+
+def test_main_body_guard_catches_global_data_bloat():
+    fat = "X" * 300
+    bad = (
+        "//@version=6\n"
+        'indicator("t", overlay=true)\n'
+        f'GLOBAL_CHUNK = "{fat}"\n'
+        "f_small(sym) =>\n"
+        f'    str.contains("{fat}", sym)\n'
+    )
+    assert validate_outputs.find_global_large_literals(bad) == [3]
+    assert validate_outputs.find_overloaded_functions(bad) == []
+
+    overloaded = "//@version=6\nindicator(\"t\", overlay=true)\n"
+    overloaded += "f_fat(sym) =>\n"
+    for _ in range(11):
+        overloaded += f'    str.contains("{fat}", sym)\n'
+    assert validate_outputs.find_overloaded_functions(overloaded) == ["f_fat"]
+
+
+def test_combined_file_has_tiny_main_body():
+    path = PROJECT_ROOT / "output" / "nse_all_in_one.pine"
+    text = path.read_text(encoding="utf-8")
+    assert validate_outputs.count_main_body_statements(text) <= 80
+    assert validate_outputs.find_global_large_literals(text) == []
+    assert validate_outputs.find_overloaded_functions(text) == []
+    assert validate_outputs.find_inline_title_violations(text) == []

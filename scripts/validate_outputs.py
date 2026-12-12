@@ -55,6 +55,13 @@ MIN_SYMBOLS: Dict[str, int] = {
 COMBINED_MIN_MF_SYMBOLS = 1_000
 COMBINED_MIN_OWNERSHIP_SYMBOLS = 1_000
 
+# CE10295 (main body too long) prevention for the combined bundle: the
+# global scope may only hold indicator/inputs/constants/var tables and a
+# tiny barstate.islast trigger; all data and rendering live in functions.
+MAX_MAIN_BODY_STATEMENTS = 80
+GLOBAL_LARGE_LITERAL_CHARS = 200
+MAX_LARGE_LITERALS_PER_FUNCTION = 10
+
 _LITERAL_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 _CONST_DECL_RE = re.compile(r"(?m)^\s*const\s+\w+\s*=")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-&]*$")
@@ -130,6 +137,153 @@ def find_bad_continuations(text: str) -> List[int]:
     return bad
 
 
+_FUNC_HEADER_RE = re.compile(r"^([A-Za-z_]\w*)\s*\(.*\)\s*=>\s*$")
+_INLINE_RE = re.compile(r'inline\s*=\s*"([^"]*)"')
+
+
+def _split_top_level_args(source: str) -> List[str]:
+    """Split a call-argument string on top-level commas (quote/paren aware)."""
+    args: List[str] = []
+    current: List[str] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in source:
+        if in_string:
+            current.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+            current.append(char)
+        elif char in "([{":
+            depth += 1
+            current.append(char)
+        elif char in ")]}":
+            depth -= 1
+            current.append(char)
+        elif char == "," and depth == 0:
+            args.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    if current:
+        args.append("".join(current))
+    return args
+
+
+def _input_title(line: str) -> str:
+    """The title (2nd positional argument) of an ``input.*(...)`` call."""
+    match = re.search(r"input\.\w+\((.*)\)\s*$", line.strip())
+    if not match:
+        return ""
+    args = _split_top_level_args(match.group(1))
+    if len(args) < 2:
+        return ""
+    title = args[1].strip()
+    if len(title) >= 2 and title[0] == '"' and title[-1] == '"':
+        return title[1:-1]
+    return title
+
+
+def find_inline_title_violations(text: str) -> List[int]:
+    """Lines where a 2nd+ ``input.*`` sharing an ``inline=`` key carries a
+    non-empty title (Pine CW10026: only the first input in an inline group
+    may have a combined title; the rest must use ``""`` + ``tooltip=``)."""
+    violations: List[int] = []
+    seen: set = set()
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if "input." not in line:
+            continue
+        inline_match = _INLINE_RE.search(line)
+        if not inline_match:
+            continue
+        key = inline_match.group(1)
+        if key in seen and _input_title(line) != "":
+            violations.append(lineno)
+        seen.add(key)
+    return violations
+
+
+def _iter_scopes(text: str):
+    """Yield ``(kind, name, lineno, line)`` per non-blank, non-comment line.
+
+    ``kind`` is ``"function"`` inside a user-defined function body (name set)
+    or ``"global"`` in the main body.  A function starts at a 0-indent
+    ``name(...) =>`` header and ends at the next 0-indent line."""
+    in_function = None
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        header = _FUNC_HEADER_RE.match(line) if indent == 0 else None
+        if header:
+            in_function = header.group(1)
+            yield ("function", in_function, lineno, line)
+            continue
+        if in_function is not None and indent == 0:
+            in_function = None
+        yield ("function" if in_function else "global", in_function, lineno, line)
+
+
+def count_main_body_statements(text: str) -> int:
+    """Top-level executable statements outside functions and ``input.*``
+    declarations (the CE10295 main-body budget)."""
+    count = 0
+    for kind, name, _lineno, line in _iter_scopes(text):
+        if kind != "global":
+            continue
+        if "input." in line:  # input declarations are exempt
+            continue
+        count += 1
+    return count
+
+
+def find_global_large_literals(text: str, threshold: int = GLOBAL_LARGE_LITERAL_CHARS) -> List[int]:
+    """Line numbers of >threshold literals in global scope (data chunks
+    must live inside lookup functions, not the main body)."""
+    bad: List[int] = []
+    for kind, _name, lineno, line in _iter_scopes(text):
+        if kind != "global" or "input." in line:
+            continue  # input declarations (titles/tooltips) are exempt
+        if any(len(literal) > threshold for literal in _LITERAL_RE.findall(line)):
+            bad.append(lineno)
+    return bad
+
+
+def find_overloaded_functions(
+    text: str, threshold: int = GLOBAL_LARGE_LITERAL_CHARS
+) -> List[str]:
+    """Function names holding more than MAX_LARGE_LITERALS_PER_FUNCTION
+    large literals (per-function bytecode limit risk)."""
+    counts: Dict[str, int] = {}
+    for kind, name, _lineno, line in _iter_scopes(text):
+        if kind == "function" and name:
+            counts[name] = counts.get(name, 0) + sum(
+                1 for literal in _LITERAL_RE.findall(line) if len(literal) > threshold
+            )
+    return [
+        name
+        for name, total in counts.items()
+        if total > MAX_LARGE_LITERALS_PER_FUNCTION
+    ]
+
+
+def function_literals(text: str, prefix: str) -> List[str]:
+    """All string literals inside functions whose name starts with prefix."""
+    literals: List[str] = []
+    for kind, name, _lineno, line in _iter_scopes(text):
+        if kind == "function" and name and name.startswith(prefix):
+            literals.extend(_LITERAL_RE.findall(line))
+    return literals
+
+
 def count_const_declarations(text: str) -> int:
     """Number of ``const`` declarations (the word in a comment is harmless)."""
     return len(_CONST_DECL_RE.findall(text))
@@ -149,7 +303,12 @@ def _block_literals(text: str, name: str) -> List[str]:
 
 def _record_symbols(text: str, block: str) -> int:
     symbols = set()
-    for literal in _block_literals(text, block):
+    literals = (
+        function_literals(text, block)
+        if block.startswith("f_")
+        else _block_literals(text, block)
+    )
+    for literal in literals:
         for record in literal.split(";"):
             symbol = record.split(",")[0].strip()
             if symbol and _SYMBOL_RE.match(symbol):
@@ -161,12 +320,11 @@ def count_symbols(target: str, text: str) -> int:
     """Count distinct embedded symbols for one indicator from its data blocks."""
     symbols = set()
     if target == "combined":
-        for name in ("CIR_B2", "CIR_B5", "CIR_B10", "CIR_B20", "CIR_BNB"):
-            for literal in _block_literals(text, name):
-                for token in literal.split(","):
-                    token = token.strip()
-                    if token and _SYMBOL_RE.match(token):
-                        symbols.add(token)
+        for literal in function_literals(text, "f_cir_part"):
+            for token in literal.split(","):
+                token = token.strip()
+                if token and _SYMBOL_RE.match(token):
+                    symbols.add(token)
         return len(symbols)
     if target == "circuits":
         for name in ("CH_B2", "CH_B5", "CH_B10", "CH_B20", "CH_BNB"):
@@ -246,13 +404,33 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
             f"line {lineno}: multi-line continuation followed by "
             "0/multiples-of-4 indentation (CE10156)"
         )
+    for lineno in find_inline_title_violations(text):
+        errors.append(
+            f"line {lineno}: non-empty title on 2nd+ inline input (CW10026)"
+        )
     if row["symbols"] < MIN_SYMBOLS[target]:  # type: ignore[operator]
         errors.append(
             f"only {row['symbols']} symbols (< {MIN_SYMBOLS[target]} floor)"
         )
     if target == "combined":
-        mf_symbols = _record_symbols(text, "MF_CHUNKS")
-        own_symbols = _record_symbols(text, "OW_CHUNKS")
+        main_body = count_main_body_statements(text)
+        row["main_body_statements"] = main_body
+        if main_body > MAX_MAIN_BODY_STATEMENTS:
+            errors.append(
+                f"main body has {main_body} statements "
+                f"(> {MAX_MAIN_BODY_STATEMENTS}, CE10295 risk)"
+            )
+        for lineno in find_global_large_literals(text):
+            errors.append(
+                f"line {lineno}: large data literal in global scope (CE10295)"
+            )
+        for func_name in find_overloaded_functions(text):
+            errors.append(
+                f"function {func_name} holds >{MAX_LARGE_LITERALS_PER_FUNCTION} "
+                "large literals (CE10295 risk)"
+            )
+        mf_symbols = _record_symbols(text, "f_mf_part")
+        own_symbols = _record_symbols(text, "f_own_part")
         row["mf_symbols"] = mf_symbols
         row["own_symbols"] = own_symbols
         if mf_symbols < COMBINED_MIN_MF_SYMBOLS:
