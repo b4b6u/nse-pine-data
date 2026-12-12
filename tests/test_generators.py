@@ -792,6 +792,9 @@ def test_render_pine_mf_defaults_and_layouts():
     assert 'showHeader = input.bool(false, "Show header banner"' in pine
     assert 'monthsToShow = input.int(4, "Months to show"' in pine
     assert "options=[4, 6, 8, 10]" in pine
+    # CE10120: input.int must not combine options= with minval/maxval/step.
+    months_line = next(line for line in pine.splitlines() if "monthsToShow" in line)
+    assert "minval=" not in months_line and "maxval=" not in months_line
     assert (
         'tooltip="Displays up to the selected number of recent months available in the '
         'rolling history.' in pine
@@ -1221,16 +1224,19 @@ def test_mf_output_decodes_zero_vs_na_correctly():
             assert cell == "-" or cell.isdigit(), f"{symbol} has a malformed cell {cell!r}"
 
     # The embedded NSE equity list is what turns "no filings" into a real 0
-    # instead of n/a, so it must be complete.
-    sec_block = re.search(r'var string SEC_SYMBOLS = (.*?)\n\n', text, re.DOTALL)
-    assert sec_block, "SEC_SYMBOLS (the NSE equity list) must be embedded"
-    sec = sec_block.group(1)
+    # instead of n/a, so it must be complete. Chunks are assigned one per
+    # SEC<i> variable (Pine v6 CE10156: no multi-line `+` continuations),
+    # then concatenated on a single SEC_SYMBOLS line.
+    sec_chunks = re.findall(r'var string SEC\d+ = "(.*)"', text)
+    assert sec_chunks, "SEC_SYMBOLS (the NSE equity list) must be embedded"
+    sec = "".join(sec_chunks)
+    assert 'var string SEC_SYMBOLS = "," + SEC0 +' in text
     # ~2 300 unheld symbols at ~8 characters each.
     assert len(sec) > 15_000, "the embedded NSE list looks truncated"
     assert sec.count(";") > 2000
     assert "20MICRONS;" in sec and "ZUARI;" in sec
     # A stock nobody files must never carry a record row, and vice versa.
-    assert not (set(records) & set(sec.replace('"', "").replace(" +", "").split(";"))), (
+    assert not (set(records) & set(sec.split(";"))), (
         "a held symbol must not also be listed as unheld"
     )
 

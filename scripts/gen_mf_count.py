@@ -729,7 +729,7 @@ PINE_BODY = """
 // ----------------------------- Inputs -------------------------------------
 grpDisp = "Display"
 showHeader = input.bool(false, "Show header banner", group=grpDisp)
-monthsToShow = input.int(4, "Months to show", minval=1, maxval={months_available}, options=[4, 6, 8, 10], tooltip="Displays up to the selected number of recent months available in the rolling history. A month the stock has no data for shows an em dash.", group=grpDisp)
+monthsToShow = input.int(4, "Months to show", options=[4, 6, 8, 10], tooltip="Displays up to the selected number of recent months available in the rolling history. A month the stock has no data for shows an em dash.", group=grpDisp)
 layoutMode = input.string("Horizontal", "Table layout", options=["Horizontal", "Vertical"], tooltip="Horizontal: the months run left to right in one compact row. Vertical: two columns with the newest month first.", group=grpDisp)
 showZeroForUnheldNse = input.bool(true, "Show 0 for NSE stocks with no MF holdings", tooltip="A valid NSE stock that no scheme holds records a real 0. Turn this off to show n/a for those instead.", group=grpDisp)
 
@@ -962,11 +962,20 @@ def render_pine(
     )
 
     if sec_chunks:
-        sec_decl = "// The complete official NSE equity list, which is how an unheld\n"
-        sec_decl += '// stock is proven to be a real 0 rather than an unknown ticker.\n'
-        sec_decl += 'var string SEC_SYMBOLS = "," + '
-        sec_decl += " +\n    ".join(f'"{chunk}"' for chunk in sec_chunks)
-        sec_decl += ' + ","'
+        # One chunk per line-assigned variable, then a single-line concat of
+        # the short names: Pine v6 rejects multi-line `+` continuations whose
+        # following line is indented by 0 or a multiple of 4 spaces (CE10156).
+        sec_lines = [
+            "// The complete official NSE equity list, which is how an unheld",
+            "// stock is proven to be a real 0 rather than an unknown ticker.",
+        ]
+        sec_lines += [
+            f'var string SEC{index} = "{chunk}"'
+            for index, chunk in enumerate(sec_chunks)
+        ]
+        joined = " + ".join(f"SEC{index}" for index in range(len(sec_chunks)))
+        sec_lines.append(f'var string SEC_SYMBOLS = "," + {joined} + ","')
+        sec_decl = "\n".join(sec_lines)
     else:
         sec_decl = 'var string SEC_SYMBOLS = ","'
     marker = "// is_nse_symbol(): exact membership in the official NSE equity list."

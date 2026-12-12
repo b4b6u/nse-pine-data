@@ -86,6 +86,58 @@ def test_count_symbols_marks_held_records_only(tmp_path):
     assert validate_outputs.count_symbols("mf", text) == 2
 
 
+def test_input_option_clash_is_rejected():
+    """CE10120: input.int/float must not mix options= with minval/maxval/step."""
+    bad = 'x = input.int(4, "M", minval=1, maxval=4, options=[4, 6])\n'
+    assert validate_outputs.find_input_option_clashes(bad) == [1]
+    bad_float = 'y = input.float(1.0, "F", step=0.5, options=[1.0, 2.0])\n'
+    assert validate_outputs.find_input_option_clashes(bad_float) == [1]
+    multi = 'x = input.int(4, "M",\n    minval=1, options=[4])\n'
+    assert validate_outputs.find_input_option_clashes(multi) == [1]
+    good = 'x = input.int(4, "M", options=[4, 6, 8, 10])\n'
+    assert validate_outputs.find_input_option_clashes(good) == []
+    ranged = 'x = input.int(4, "M", minval=1, maxval=9)\n'
+    assert validate_outputs.find_input_option_clashes(ranged) == []
+
+
+def test_bad_continuation_is_rejected():
+    """CE10156: trailing operator + next line indented 0 or multiple of 4."""
+    bad4 = 'var string S = "a" +\n    "b"\n'
+    assert validate_outputs.find_bad_continuations(bad4) == [1]
+    bad0 = 'var string S = "a" +\n"b"\n'
+    assert validate_outputs.find_bad_continuations(bad0) == [1]
+    bad_kw = 'x = a and\n    b\n'
+    assert validate_outputs.find_bad_continuations(bad_kw) == [1]
+    # Indentation that Pine accepts (not 0, not a multiple of 4).
+    good = 'var string S = "a" +\n     "b"\n'
+    assert validate_outputs.find_bad_continuations(good) == []
+    # Array-element commas are the sanctioned multi-line form here.
+    arr = 'var array<string> A = array.from(\n     "x",\n     "y")\n'
+    assert validate_outputs.find_bad_continuations(arr) == []
+
+
+def test_validate_file_rejects_ce10120_and_ce10156(tmp_path):
+    text = _good_circuits_text().replace(
+        'indicator("t", overlay=true)',
+        'indicator("t", overlay=true)\n'
+        'm = input.int(4, "M", minval=1, options=[4])\n'
+        'var string S = "a" +\n    "b"',
+    )
+    path = tmp_path / "nse_circuit_limit.pine"
+    path.write_text(text, encoding="utf-8")
+    row = validate_outputs.validate_file(path, "circuits")
+    assert not row["ok"]
+    joined = " ".join(row["errors"])
+    assert "CE10120" in joined and "CE10156" in joined
+
+
+def test_generated_outputs_pass_new_v6_checks():
+    output_dir = PROJECT_ROOT / "output"
+    for target, filename in validate_outputs.TARGET_FILES.items():
+        row = validate_outputs.validate_file(output_dir / filename, target)
+        assert row["ok"], f"{filename} failed validation: {row['errors']}"
+
+
 def test_main_exit_codes_and_markdown(tmp_path, capsys):
     (tmp_path / "nse_circuit_limit.pine").write_text(
         _good_circuits_text(), encoding="utf-8"

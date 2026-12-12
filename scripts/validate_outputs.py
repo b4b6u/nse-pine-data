@@ -51,11 +51,69 @@ MIN_SYMBOLS: Dict[str, int] = {
 _LITERAL_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 _CONST_DECL_RE = re.compile(r"(?m)^\s*const\s+\w+\s*=")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-&]*$")
+_INPUT_CALL_RE = re.compile(r"input\.(?:int|float)\s*\(")
+_CONTINUATION_RE = re.compile(r"(?:\+|\band\b|\bor\b|\?|:)\s*$")
 
 
 def longest_literal(text: str) -> int:
     """Length of the longest double-quoted string literal *content*."""
     return max((len(match.group(1)) for match in _LITERAL_RE.finditer(text)), default=0)
+
+
+def find_input_option_clashes(text: str) -> List[int]:
+    """Line numbers of ``input.int/float`` calls mixing ``options=`` with
+    ``minval=``/``maxval=``/``step=`` (Pine v6 CE10120).
+
+    Calls are accumulated across lines until their parentheses balance
+    (quotes respected), so a call split over several lines is still caught.
+    """
+    clashes: List[int] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        match = _INPUT_CALL_RE.search(lines[index])
+        if not match:
+            index += 1
+            continue
+        start = index
+        call_lines = [lines[index][match.start():]]
+        depth = 0
+        in_str = False
+        while index < len(lines):
+            segment = call_lines[-1] if index == start else lines[index]
+            if index != start:
+                call_lines.append(lines[index])
+            for char in segment:
+                if char == '"':
+                    in_str = not in_str
+                elif not in_str and char == "(":
+                    depth += 1
+                elif not in_str and char == ")":
+                    depth -= 1
+            if depth <= 0:
+                break
+            index += 1
+        call = "\n".join(call_lines)
+        if "options=" in call and any(
+            kw in call for kw in ("minval=", "maxval=", "step=")
+        ):
+            clashes.append(start + 1)
+        index += 1
+    return clashes
+
+
+def find_bad_continuations(text: str) -> List[int]:
+    """Line numbers ending in an operator whose next line is indented by 0
+    or a multiple of 4 spaces (Pine v6 CE10156)."""
+    bad: List[int] = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines[:-1]):
+        if _CONTINUATION_RE.search(line):
+            nxt = lines[index + 1]
+            indent = len(nxt) - len(nxt.lstrip(" "))
+            if indent % 4 == 0:
+                bad.append(index + 1)
+    return bad
 
 
 def count_const_declarations(text: str) -> int:
@@ -146,6 +204,16 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
         )
     if row["const_count"]:  # type: ignore[arg-type]
         errors.append(f"{row['const_count']} const declaration(s)")
+    for lineno in find_input_option_clashes(text):
+        errors.append(
+            f"line {lineno}: input.int/float mixes options= with "
+            "minval=/maxval=/step= (CE10120)"
+        )
+    for lineno in find_bad_continuations(text):
+        errors.append(
+            f"line {lineno}: multi-line continuation followed by "
+            "0/multiples-of-4 indentation (CE10156)"
+        )
     if row["symbols"] < MIN_SYMBOLS[target]:  # type: ignore[operator]
         errors.append(
             f"only {row['symbols']} symbols (< {MIN_SYMBOLS[target]} floor)"
