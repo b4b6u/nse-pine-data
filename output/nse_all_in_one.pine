@@ -58,7 +58,7 @@ N10 = 209
 N20 = 2299
 NNB = 566
 OWN_QTR = "30-Sep-2026"
-OWN_UPDATED = "12-Dec-2026 14:15 IST"
+OWN_UPDATED = "12-Dec-2026 14:17 IST"
 N_MONTHS = 4
 MONTH_LABELS = array.from("Jul-26", "Aug-26", "Sep-26", "Oct-26")
 

@@ -6,7 +6,7 @@
 // Months    : Jul-26, Aug-26, Sep-26, Oct-26  (oldest -> newest)
 // Symbols   : 1800 tracked by the aggregator, 1358 with holdings,
 //             2295 valid NSE equities held by no scheme (shown as "0")
-// Generated : 12-Dec-2026 13:49 IST
+// Generated : 12-Dec-2026 14:17 IST
 // Rebuild   : python scripts/gen_mf_count.py
 //
 // The data block stores one compact record per symbol: "SYM,c1,c2,..." holding
@@ -40,7 +40,7 @@ grpSym = "Symbol"
 symIn = input.string("", "Symbol override", tooltip="Leave blank to use the chart symbol", group=grpSym)
 
 // --------------------------- Constants ------------------------------------
-GENERATED_IST = "12-Dec-2026 13:49 IST"
+GENERATED_IST = "12-Dec-2026 14:17 IST"
 N_MONTHS = 4
 MONTH_LABELS = array.from("Jul-26", "Aug-26", "Sep-26", "Oct-26")
 
