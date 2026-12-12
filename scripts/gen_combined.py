@@ -362,8 +362,9 @@ f_findUnifiedInChunk(sym, chunk) =>
     int p1 = str.pos(chunk, ";" + sym + "|")
     if p1 >= 0
         int start = p1 + str.length(sym) + 2
-        int p2 = str.pos(chunk, ";", start)
-        string payload = p2 >= 0 ? str.substring(chunk, start, p2 - start) : str.substring(chunk, start, str.length(chunk))
+        string tail = str.substring(chunk, start)
+        int p2 = str.pos(tail, ";")
+        string payload = p2 >= 0 ? str.substring(tail, 0, p2) : tail
         found := "F|" + payload
     else
         if str.pos(chunk, ";" + sym + ";") >= 0
@@ -391,14 +392,14 @@ f_monthTxt(idx) =>
 f_mfCell(payload, idx) =>
     string cell = "—"
     if str.length(payload) >= idx * 2 + 2
-        int value = f_b62(str.substring(payload, idx * 2, 2))
+        int value = f_b62(str.substring(payload, idx * 2, idx * 2 + 2))
         cell := value < 0 ? "—" : str.tostring(value)
     cell
 
 f_mfNum(payload, idx) =>
     float result = na
     if str.length(payload) >= idx * 2 + 2
-        int value = f_b62(str.substring(payload, idx * 2, 2))
+        int value = f_b62(str.substring(payload, idx * 2, idx * 2 + 2))
         result := value < 0 ? na : float(value)
     result
 
@@ -417,7 +418,7 @@ f_mfValueCol(payload, held, idx) =>
 f_ownField(payload, idx) =>
     float result = na
     if str.length(payload) >= idx * 2 + 2
-        int tenths = f_b62(str.substring(payload, idx * 2, 2))
+        int tenths = f_b62(str.substring(payload, idx * 2, idx * 2 + 2))
         result := tenths >= 0 ? tenths / 10.0 : na
     result
 

@@ -421,3 +421,108 @@ def test_ten_month_mf_history_stays_under_literal_budget():
     total = validate_outputs.total_literal_chars(pine)
     assert total <= validate_outputs.COMBINED_MAX_LITERAL_CHARS
     assert len(_decode_unified(pine)["RELIANCE"]["mf"]) == 10
+
+
+# --- Pine-semantics simulation: 2-arg str.pos + [begin, end) str.substring ---
+
+
+def _pine_substr(source: str, begin: int, end: int | None = None) -> str:
+    """Exact Pine v6 str.substring semantics: [begin, end), or to-end."""
+    return source[begin:] if end is None else source[begin:end]
+
+
+def _sim_find_unified_in_chunk(symbol: str, chunk: str) -> str:
+    """Mirror of f_findUnifiedInChunk in the generated Pine."""
+    p1 = chunk.find(";" + symbol + "|")
+    if p1 >= 0:
+        start = p1 + len(symbol) + 2
+        tail = _pine_substr(chunk, start)
+        p2 = tail.find(";")
+        payload = _pine_substr(tail, 0, p2) if p2 >= 0 else tail
+        return "F|" + payload
+    if chunk.find(";" + symbol + ";") >= 0:
+        return "F|"
+    return ""
+
+
+def _sim_lookup_unified(symbol: str, chunks) -> str:
+    for chunk in chunks:
+        found = _sim_find_unified_in_chunk(symbol, chunk)
+        if found != "":
+            return found
+    return ""
+
+
+def _sim_b62_pair(field: str, idx: int) -> int:
+    """Mirror of f_b62(str.substring(field, idx*2, idx*2+2))."""
+    pair = _pine_substr(field, idx * 2, idx * 2 + 2)
+    if pair == "..":
+        return -1
+    return gen_combined.B62_ALPHABET.index(pair[0]) * 62 + gen_combined.B62_ALPHABET.index(pair[1])
+
+
+def _sim_decode_symbol(symbol: str, chunks):
+    uni = _sim_lookup_unified(symbol, chunks)
+    assert uni.startswith("F|"), symbol
+    parts = uni.split("|")
+    band_code = parts[1] if len(parts) > 1 else ""
+    mf_field = parts[2] if len(parts) > 2 else ""
+    own_field = parts[3] if len(parts) > 3 else ""
+    return {
+        "band_code": band_code,
+        "mf": [_sim_b62_pair(mf_field, i) for i in range(len(mf_field) // 2)] if mf_field else None,
+        "own": [_sim_b62_pair(own_field, i) for i in range(3)] if own_field else None,
+    }
+
+
+def test_pine_semantics_simulation_synthetic_milestones():
+    pine = _render()
+    chunks = validate_outputs.function_literals(pine, "f_uni_part")
+    expected_mf = {
+        "RELIANCE": [658, 653, 672, 665],
+        "TCS": [460, 456, 448, 466],
+        "INFY": [612, 602, 594, 587],
+        "HDFCBANK": [729, 730, 751, 748],
+        "SAKSOFT": [0, 0, 1, 1],
+        "SKYWAYS": [0, 17, 7, 7],
+    }
+    for symbol, expected in expected_mf.items():
+        decoded = _sim_decode_symbol(symbol, chunks)
+        assert decoded["mf"] == expected, symbol
+        # Months 2..4 (indices 1..3) exercise the (idx*2, idx*2+2) slicing.
+        assert decoded["mf"][1:] == expected[1:], symbol
+    # Ownership pairs: (0,2) promoter, (2,4) FII, (4,6) DII.
+    assert _sim_decode_symbol("RELIANCE", chunks)["own"] == [500, 105, 52]
+    assert _sim_decode_symbol("TCS", chunks)["own"] == [717, -1, 81]
+    unheld = _sim_decode_symbol("AAAUNHELD", chunks)
+    assert unheld["band_code"] == "" and unheld["mf"] is None
+    assert _sim_lookup_unified("AAPL", chunks) == ""
+    # The old length-style slicing (idx*2, 2) with end-index semantics
+    # yields "" for idx >= 1 -- the latent bug this test guards against.
+    mf_field = _sim_lookup_unified("RELIANCE", chunks).split("|")[2]
+    assert _pine_substr(mf_field, 2, 2) == ""
+
+
+def test_pine_semantics_simulation_matches_real_outputs():
+    pine = (PROJECT_ROOT / "output" / "nse_all_in_one.pine").read_text(encoding="utf-8")
+    chunks = validate_outputs.function_literals(pine, "f_uni_part")
+    expected_mf = {
+        "RELIANCE": [658, 653, 672, 665],
+        "TCS": [460, 456, 448, 466],
+        "INFY": [612, 602, 594, 587],
+        "HDFCBANK": [729, 730, 751, 748],
+        "SAKSOFT": [0, 0, 1, 1],
+        "SKYWAYS": [0, 17, 7, 7],
+    }
+    reference = _decode_unified(pine)
+    for symbol, expected in expected_mf.items():
+        simulated = _sim_decode_symbol(symbol, chunks)
+        assert simulated["mf"] == expected, symbol
+        assert simulated["own"] == reference[symbol]["own"], symbol
+    # Full-universe: Pine-semantics simulation == Python decoder everywhere.
+    for symbol, expected in reference.items():
+        simulated = _sim_decode_symbol(symbol, chunks)
+        assert simulated["mf"] == expected["mf"], symbol
+        assert simulated["own"] == expected["own"], symbol
+        assert simulated["band_code"] == expected["band_code"], symbol
+    assert _sim_lookup_unified("AAPL", chunks) == ""

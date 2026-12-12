@@ -244,6 +244,68 @@ def find_inline_title_violations(text: str) -> List[int]:
     return violations
 
 
+def _call_arg_lists(text: str, func_name: str) -> List[Tuple[int, List[str]]]:
+    """``(lineno, args)`` for every ``func_name(...)`` call, quote/paren aware."""
+    results: List[Tuple[int, List[str]]] = []
+    for match in re.finditer(rf"{re.escape(func_name)}\s*\(", text):
+        start = match.end()  # index just after '('
+        depth = 1
+        in_string = False
+        escaped = False
+        index = start
+        while index < len(text) and depth > 0:
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            index += 1
+        inner = text[start : index - 1] if depth == 0 else text[start:]
+        lineno = text.count("\n", 0, match.start()) + 1
+        results.append((lineno, _split_top_level_args(inner)))
+    return results
+
+
+def find_str_pos_arity_violations(text: str) -> List[int]:
+    """Lines whose ``str.pos(...)`` call does not have exactly 2 arguments
+    (Pine v6 CE10115: str.pos takes only source + target)."""
+    return [
+        lineno
+        for lineno, args in _call_arg_lists(text, "str.pos")
+        if len(args) != 2
+    ]
+
+
+def find_bad_substring_calls(text: str) -> List[int]:
+    """Lines with length-style ``str.substring`` misuse.
+
+    Pine v6 ``str.substring(s, begin, end)`` takes an END index, so
+    ``(x, pos, 2)`` with non-zero pos and ``(x, start, p2 - start)``
+    (a length) both slice the wrong range."""
+    bad: List[int] = []
+    for lineno, args in _call_arg_lists(text, "str.substring"):
+        if len(args) != 3:
+            continue
+        begin = args[1].strip()
+        end = args[2].strip()
+        # (computed_pos, small_literal) is length-style misuse; a numeric
+        # begin like (pair, 1, 2) is a correct end-index single-char slice.
+        if end.isdigit() and not begin.isdigit():
+            bad.append(lineno)
+        elif re.fullmatch(r"[A-Za-z_]\w* - [A-Za-z_]\w*", end):
+            bad.append(lineno)
+    return bad
+
+
 def _iter_scopes(text: str):
     """Yield ``(kind, name, lineno, line)`` per non-blank, non-comment line.
 
@@ -444,6 +506,14 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
         errors.append(
             f"line {lineno}: non-empty title on 2nd+ inline input (CW10026)"
         )
+    for lineno in find_str_pos_arity_violations(text):
+        errors.append(f"line {lineno}: str.pos() must have exactly 2 arguments (CE10115)")
+    if target == "combined":
+        for lineno in find_bad_substring_calls(text):
+            errors.append(
+                f"line {lineno}: length-style str.substring() call "
+                "(Pine uses end-index semantics)"
+            )
     if row["symbols"] < MIN_SYMBOLS[target]:  # type: ignore[operator]
         errors.append(
             f"only {row['symbols']} symbols (< {MIN_SYMBOLS[target]} floor)"

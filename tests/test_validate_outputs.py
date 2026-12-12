@@ -210,3 +210,43 @@ def test_combined_file_has_tiny_main_body():
     assert validate_outputs.find_global_large_literals(text) == []
     assert validate_outputs.find_overloaded_functions(text) == []
     assert validate_outputs.find_inline_title_violations(text) == []
+
+
+def test_str_pos_arity_guard_catches_ce10115():
+    bad = (
+        "//@version=6\n"
+        'indicator("t", overlay=true)\n'
+        'x = str.pos(chunk, ";", start)\n'
+        'y = str.pos(B62, str.substring(pair, 0, 1))\n'
+    )
+    assert validate_outputs.find_str_pos_arity_violations(bad) == [3]
+    good = (
+        "//@version=6\n"
+        'indicator("t", overlay=true)\n'
+        'y = str.pos(B62, str.substring(pair, 0, 1)) * 62 + str.pos(B62, str.substring(pair, 1, 2))\n'
+        'z = str.pos(tail, ";")\n'
+    )
+    assert validate_outputs.find_str_pos_arity_violations(good) == []
+
+
+def test_bad_substring_guard_catches_length_style_calls():
+    bad = (
+        "//@version=6\n"
+        'indicator("t", overlay=true)\n'
+        "a = f_b62(str.substring(payload, idx * 2, 2))\n"
+        "b = str.substring(chunk, start, p2 - start)\n"
+        "c = str.substring(pair, 1, 2)\n"
+        "d = str.substring(tail, 0, p2)\n"
+        "e = f_b62(str.substring(payload, idx * 2, idx * 2 + 2))\n"
+        "f = str.substring(chunk, start)\n"
+    )
+    assert validate_outputs.find_bad_substring_calls(bad) == [3, 4]
+
+
+def test_generated_outputs_have_clean_str_calls():
+    output_dir = PROJECT_ROOT / "output"
+    for target, filename in validate_outputs.TARGET_FILES.items():
+        text = (output_dir / filename).read_text(encoding="utf-8")
+        assert validate_outputs.find_str_pos_arity_violations(text) == [], filename
+    combined = (output_dir / "nse_all_in_one.pine").read_text(encoding="utf-8")
+    assert validate_outputs.find_bad_substring_calls(combined) == []
