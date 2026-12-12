@@ -145,6 +145,121 @@ def ownership_rows(cache: dict) -> Tuple[List[Tuple[str, int, int, int]], str]:
 
 
 # --------------------------------------------------------------------------- #
+# Unified single-record encoding (CE10117 token budget)
+# --------------------------------------------------------------------------- #
+# Every ticker name is stored at most once across the whole script:
+#   SYM|B|MF|OWN   (trailing empty fields trimmed; 20% band B omitted)
+# Band codes: ""=20%  "2"=2%  "5"=5%  "1"=10%  "N"=No Band  "X"=not in sec_list
+# MF: one base-62 pair per month (".." = missing).  OWN: base-62 pairs of
+# promoter/FII/DII in tenths of a percent (".." = not reported).  Records
+# are ';'-delimited and every chunk starts and ends with ';'.
+
+B62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+BAND_CODES = {"2%": "2", "5%": "5", "10%": "1", "20%": "", "No Band": "N"}
+CODE_BANDS = {code: label for label, code in BAND_CODES.items()}
+CODE_BANDS["X"] = ""  # present in MF/Ownership but absent from sec_list.csv
+
+
+def encode_b62_pair(value: int | None) -> str:
+    """Lossless 2-char base-62 encoding; ``None`` (missing) -> ``".."``."""
+    if value is None:
+        return ".."
+    if not 0 <= value <= 3842:
+        raise ValueError(f"value {value} does not fit a base-62 pair (0..3842)")
+    return B62_ALPHABET[value // 62] + B62_ALPHABET[value % 62]
+
+
+def decode_b62_pair(pair: str) -> int:
+    """Inverse of :func:`encode_b62_pair`; ``".."`` -> ``-1``."""
+    if pair == "..":
+        return -1
+    return B62_ALPHABET.index(pair[0]) * 62 + B62_ALPHABET.index(pair[1])
+
+
+def encode_mf_field(series: dict, months: Sequence[str]) -> str:
+    pairs = []
+    for month in months:
+        value = series.get(month)
+        pairs.append(encode_b62_pair(value if isinstance(value, int) else None))
+    return "".join(pairs)
+
+
+def encode_own_field(entry: dict) -> str:
+    pairs = []
+    for key in ("p", "f", "d"):
+        tenths = _tenths(entry.get(key))
+        pairs.append(encode_b62_pair(tenths if tenths >= 0 else None))
+    return "".join(pairs)
+
+
+def build_unified_records(
+    bands: Dict[str, List[str]], mf_ledger: dict, months: Sequence[str], own_cache: dict
+) -> List[str]:
+    """Sorted union universe as ``SYM|B|MF|OWN`` records (trailing-trimmed)."""
+    band_of: Dict[str, str] = {}
+    for label in BAND_ORDER:
+        for symbol in bands.get(label, []):
+            band_of[symbol.upper()] = BAND_CODES[label]
+    mf_symbols = mf_ledger.get("symbols") or {}
+    universe = sorted(set(band_of) | set(mf_symbols) | set(own_cache))
+    records: List[str] = []
+    for symbol in universe:
+        if ";" in symbol or "|" in symbol:
+            raise ValueError(f"symbol {symbol!r} contains a reserved delimiter")
+        fields = [band_of.get(symbol, "X")]
+        if symbol in mf_symbols:
+            fields.append(encode_mf_field(mf_symbols[symbol], months))
+        else:
+            fields.append("")
+        entry = own_cache.get(symbol)
+        fields.append(encode_own_field(entry) if isinstance(entry, dict) else "")
+        while fields and fields[-1] == "":
+            fields.pop()
+        records.append(symbol if not fields else symbol + "|" + "|".join(fields))
+    return records
+
+
+def build_unified_chunks(records: Sequence[str], limit: int = MAX_CHUNK_CHARS) -> List[str]:
+    """Pack records into ';'-wrapped chunks of at most ``limit`` chars."""
+    chunks: List[str] = []
+    current = ";"
+    for record in records:
+        token = record + ";"
+        if len(current) > 1 and len(current) + len(token) > limit:
+            chunks.append(current)
+            current = ";" + token
+        else:
+            current += token
+    chunks.append(current)
+    assert all(len(chunk) <= limit for chunk in chunks), "chunk exceeds the cap"
+    return chunks
+
+
+def _unified_funcs(chunks: Sequence[str]) -> str:
+    """``f_uni_partN`` functions (<=6 chunks each) + ``f_lookupUnified``."""
+    out: List[str] = []
+    groups = [list(chunks[i : i + CHUNKS_PER_FUNCTION]) for i in range(0, len(chunks), CHUNKS_PER_FUNCTION)] or [[]]
+    for index, group in enumerate(groups, start=1):
+        lines = [f"f_uni_part{index}(sym) =>", '    string found = ""']
+        for chunk in group:
+            lines += [
+                '    if found == ""',
+                f'        found := f_findUnifiedInChunk(sym, "{chunk}")',
+            ]
+        lines.append("    found")
+        out.append("\n".join(lines))
+    lines = ["f_lookupUnified(sym) =>", "    string found = f_uni_part1(sym)"]
+    for index in range(2, len(groups) + 1):
+        lines += [
+            '    if found == ""',
+            f"        found := f_uni_part{index}(sym)",
+        ]
+    lines.append("    found")
+    out.append("\n".join(lines))
+    return "\n\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
 # Pine template — everything heavy lives in functions (CE10295 guard)
 # --------------------------------------------------------------------------- #
 
@@ -210,6 +325,7 @@ NNB = __NNB__
 OWN_QTR = "__OWN_QTR__"
 OWN_UPDATED = "__GENERATED__"
 N_MONTHS = __N_MONTHS__
+B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 MONTH_LABELS = __MONTH_LABELS__
 
 // --------------------------- Tables ---------------------------------------
@@ -241,17 +357,24 @@ f_tblSize() =>
         "Large" => size.large
         => size.small
 
-f_findInList(sym, chunk) =>
-    str.contains("," + chunk + ",", "," + sym + ",")
+f_findUnifiedInChunk(sym, chunk) =>
+    string found = ""
+    int p1 = str.pos(chunk, ";" + sym + "|")
+    if p1 >= 0
+        int start = p1 + str.length(sym) + 2
+        int p2 = str.pos(chunk, ";", start)
+        string payload = p2 >= 0 ? str.substring(chunk, start, p2 - start) : str.substring(chunk, start, str.length(chunk))
+        found := "F|" + payload
+    else
+        if str.pos(chunk, ";" + sym + ";") >= 0
+            found := "F|"
+    found
 
-f_findRecord(sym, chunk) =>
-    string payload = ""
-    string[] tokens = str.split(chunk, ";")
-    for j = 0 to array.size(tokens) - 1
-        string token = array.get(tokens, j)
-        if str.startswith(token, sym + ",")
-            payload := str.substring(token, str.length(sym) + 1, str.length(token))
-    payload
+f_b62(pair) =>
+    pair == ".." ? -1 : str.pos(B62, str.substring(pair, 0, 1)) * 62 + str.pos(B62, str.substring(pair, 1, 2))
+
+f_part(parts, idx) =>
+    array.size(parts) > idx ? array.get(parts, idx) : ""
 
 f_bandColor(b) =>
     switch b
@@ -266,18 +389,17 @@ f_monthTxt(idx) =>
     array.size(MONTH_LABELS) > idx ? array.get(MONTH_LABELS, idx) : "-"
 
 f_mfCell(payload, idx) =>
-    string cell = "-"
-    if str.length(payload) > 0
-        string[] parts = str.split(payload, ",")
-        if array.size(parts) > idx
-            cell := array.get(parts, idx)
-    cell == "-" ? "—" : cell
+    string cell = "—"
+    if str.length(payload) >= idx * 2 + 2
+        int value = f_b62(str.substring(payload, idx * 2, 2))
+        cell := value < 0 ? "—" : str.tostring(value)
+    cell
 
 f_mfNum(payload, idx) =>
     float result = na
-    string cell = f_mfCell(payload, idx)
-    if cell != "—"
-        result := str.tonumber(cell)
+    if str.length(payload) >= idx * 2 + 2
+        int value = f_b62(str.substring(payload, idx * 2, 2))
+        result := value < 0 ? na : float(value)
     result
 
 f_mfValueTxt(payload, held, zero, idx) =>
@@ -294,23 +416,22 @@ f_mfValueCol(payload, held, idx) =>
 
 f_ownField(payload, idx) =>
     float result = na
-    if str.length(payload) > 0
-        string[] parts = str.split(payload, ",")
-        if array.size(parts) > idx
-            float raw = str.tonumber(array.get(parts, idx))
-            if not na(raw) and raw >= 0
-                result := raw / 10.0
+    if str.length(payload) >= idx * 2 + 2
+        int tenths = f_b62(str.substring(payload, idx * 2, 2))
+        result := tenths >= 0 ? tenths / 10.0 : na
     result
 
 f_pctTxt(value) =>
     na(value) ? "n/a" : str.tostring(value, "#.0") + "%"
 
+f_cell(tbl, col, row, txt, tc, bg, ha) =>
+    table.cell(tbl, col, row, txt, text_color=tc, text_size=f_tblSize(), bgcolor=bg, text_halign=ha)
+
+f_cellB(tbl, col, row, txt) =>
+    table.cell(tbl, col, row, txt, text_color=color.white, text_size=f_tblSize(), bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+
 // --------------------------- Embedded data (in functions) -----------------
-__CIRCUITS_FUNCS__
-
-__MF_FUNCS__
-
-__OWN_FUNCS__
+__UNI_FUNCS__
 
 // --------------------------- Renderers (functions) ------------------------
 f_divider(tbl, row, cols, label) =>
@@ -321,77 +442,73 @@ f_divider(tbl, row, cols, label) =>
     row + 1
 
 f_renderCircuits(tbl, row, hdr, brd, bandTxt, selSym) =>
-    sz = f_tblSize()
     int r = row
     if hdr
-        table.cell(tbl, 0, r, "NSE CIRCUIT LIMIT", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        f_cellB(tbl, 0, r, "NSE CIRCUIT LIMIT")
         table.merge_cells(tbl, 0, r, 1, r)
         r += 1
-    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Symbol", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, selSym, color.white, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Circuit band", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, bandTxt, text_color=color.white, text_size=sz, bgcolor=color.new(f_bandColor(bandTxt), 20), text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Circuit band", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, bandTxt, color.white, color.new(f_bandColor(bandTxt), 20), text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Updated (IST)", text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, UPDATED_IST, text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Updated (IST)", mutedIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, UPDATED_IST, textIn, bgIn, text.align_right)
     r += 1
     if brd
-        table.cell(tbl, 0, r, "2% band", text_color=colB2, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, r, str.tostring(N2) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 0, r, "2% band", colB2, bgIn, text.align_left)
+        f_cell(tbl, 1, r, str.tostring(N2) + " syms", textIn, bgIn, text.align_right)
         r += 1
-        table.cell(tbl, 0, r, "5% band", text_color=colB5, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, r, str.tostring(N5) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 0, r, "5% band", colB5, bgIn, text.align_left)
+        f_cell(tbl, 1, r, str.tostring(N5) + " syms", textIn, bgIn, text.align_right)
         r += 1
-        table.cell(tbl, 0, r, "10% band", text_color=colB10, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, r, str.tostring(N10) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 0, r, "10% band", colB10, bgIn, text.align_left)
+        f_cell(tbl, 1, r, str.tostring(N10) + " syms", textIn, bgIn, text.align_right)
         r += 1
-        table.cell(tbl, 0, r, "20% band", text_color=colB20, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, r, str.tostring(N20) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 0, r, "20% band", colB20, bgIn, text.align_left)
+        f_cell(tbl, 1, r, str.tostring(N20) + " syms", textIn, bgIn, text.align_right)
         r += 1
-        table.cell(tbl, 0, r, "No band", text_color=colBNB, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, r, str.tostring(NNB) + " syms", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 0, r, "No band", colBNB, bgIn, text.align_left)
+        f_cell(tbl, 1, r, str.tostring(NNB) + " syms", textIn, bgIn, text.align_right)
         r += 1
     r
 
 f_renderMfVert(tbl, row, hdr, startIdx, shown, selSym, payload, held, zero) =>
-    sz = f_tblSize()
     int r = row
     if hdr
-        table.cell(tbl, 0, r, "MF SCHEME COUNT", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        f_cellB(tbl, 0, r, "MF SCHEME COUNT")
         table.merge_cells(tbl, 0, r, 1, r)
         r += 1
-    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Symbol", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, selSym, color.white, bgIn, text.align_right)
     r += 1
     for k = 0 to shown - 1
         int idx = startIdx + shown - 1 - k
-        table.cell(tbl, 0, r, f_monthTxt(idx), text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-        table.cell(tbl, 1, r, f_mfValueTxt(payload, held, zero, idx), text_color=f_mfValueCol(payload, held, idx), text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 0, r, f_monthTxt(idx), mutedIn, bgIn, text.align_left)
+        f_cell(tbl, 1, r, f_mfValueTxt(payload, held, zero, idx), f_mfValueCol(payload, held, idx), bgIn, text.align_right)
         r += 1
     r
 
 f_renderMfHoriz(tbl, row, hdr, startIdx, shown, selSym, payload, held, zero) =>
-    sz = f_tblSize()
     int r = row
     if hdr
-        table.cell(tbl, 0, r, "MF SCHEME COUNT", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        f_cellB(tbl, 0, r, "MF SCHEME COUNT")
         if shown > 0
             table.merge_cells(tbl, 0, r, shown, r)
         r += 1
-    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    f_cell(tbl, 0, r, "Symbol", textIn, bgIn, text.align_left)
     for k = 0 to shown - 1
         int idx = startIdx + k
-        table.cell(tbl, 1 + k, r, f_monthTxt(idx), text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_center)
+        f_cell(tbl, 1 + k, r, f_monthTxt(idx), mutedIn, bgIn, text.align_center)
     r += 1
-    table.cell(tbl, 0, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
+    f_cell(tbl, 0, r, selSym, color.white, bgIn, text.align_left)
     for k = 0 to shown - 1
         int idx = startIdx + k
-        table.cell(tbl, 1 + k, r, f_mfValueTxt(payload, held, zero, idx), text_color=f_mfValueCol(payload, held, idx), text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+        f_cell(tbl, 1 + k, r, f_mfValueTxt(payload, held, zero, idx), f_mfValueCol(payload, held, idx), bgIn, text.align_right)
     r + 1
 
 f_renderOwnership(tbl, row, hdr, selSym, payload) =>
-    sz = f_tblSize()
     int r = row
     float ownPromoter = f_ownField(payload, 0)
     float ownFii = f_ownField(payload, 1)
@@ -400,32 +517,32 @@ f_renderOwnership(tbl, row, hdr, selSym, payload) =>
     float ownOther = (na(ownPublic) or na(ownFii) or na(ownDii)) ? na : ownPublic - ownFii - ownDii
     color promoterCol = na(ownPromoter) ? textIn : ownPromoter >= 50 ? ownGoodIn : ownWarnIn
     if hdr
-        table.cell(tbl, 0, r, "NSE FUND OWNERSHIP", text_color=color.white, text_size=sz, bgcolor=headerBgIn, text_halign=text.align_left, text_formatting=text.format_bold)
+        f_cellB(tbl, 0, r, "NSE FUND OWNERSHIP")
         table.merge_cells(tbl, 0, r, 1, r)
         r += 1
-    table.cell(tbl, 0, r, "Symbol", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, selSym, text_color=color.white, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Symbol", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, selSym, color.white, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Quarter", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, OWN_QTR, text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Quarter", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, OWN_QTR, textIn, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Promoter", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, f_pctTxt(ownPromoter), text_color=promoterCol, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Promoter", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, f_pctTxt(ownPromoter), promoterCol, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "FII / FPI", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, f_pctTxt(ownFii), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "FII / FPI", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, f_pctTxt(ownFii), textIn, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "DII / MF", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, f_pctTxt(ownDii), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "DII / MF", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, f_pctTxt(ownDii), textIn, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Public", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, f_pctTxt(ownPublic), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Public", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, f_pctTxt(ownPublic), textIn, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Other public", text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, f_pctTxt(ownOther), text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Other public", textIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, f_pctTxt(ownOther), textIn, bgIn, text.align_right)
     r += 1
-    table.cell(tbl, 0, r, "Updated (IST)", text_color=mutedIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_left)
-    table.cell(tbl, 1, r, OWN_UPDATED, text_color=textIn, text_size=sz, bgcolor=bgIn, text_halign=text.align_right)
+    f_cell(tbl, 0, r, "Updated (IST)", mutedIn, bgIn, text.align_left)
+    f_cell(tbl, 1, r, OWN_UPDATED, textIn, bgIn, text.align_right)
     r + 1
 
 f_renderAnchorGroup(posStr, cols, rows, incCir, incMf, incOwn, stacked, mfVert, selSym, cirBandTxt, mfPayload, mfHeld, mfZero, mfStart, mfShown, ownPayload) =>
@@ -452,19 +569,16 @@ f_runLastBar(overrideSym) =>
     string chartSym = str.upper(str.replace(str.replace(syminfo.ticker, ".NS", ""), "NSE:", ""))
     string trimmed = str.upper(str.trim(overrideSym))
     string selSym = trimmed != "" ? trimmed : chartSym
-    string cirBandTxt = "n/a"
-    string mfPayload = ""
-    string ownPayload = ""
-    bool mfHeld = false
-    bool mfZero = false
-    if showCircuits
-        cirBandTxt := f_lookupCircuit(selSym)
-    if showMf
-        mfPayload := f_lookupMf(selSym)
-        mfHeld := str.length(mfPayload) > 0
-        mfZero := mfShowZero and f_lookupCircuit(selSym) != ""
-    if showOwnership
-        ownPayload := f_lookupOwn(selSym)
+    string uni = ""
+    if showCircuits or showMf or showOwnership
+        uni := f_lookupUnified(selSym)
+    string[] uniParts = str.split(uni, "|")
+    string bandCode = f_part(uniParts, 1)
+    string cirBandTxt = uni == "" or bandCode == "X" ? "n/a" : bandCode == "2" ? "2%" : bandCode == "5" ? "5%" : bandCode == "1" ? "10%" : bandCode == "N" ? "No Band" : "20%"
+    string mfPayload = f_part(uniParts, 2)
+    string ownPayload = f_part(uniParts, 3)
+    bool mfHeld = mfPayload != ""
+    bool mfZero = mfShowZero and uni != "" and bandCode != "X" and not mfHeld
     int shown = math.min(math.max(mfMonthsToShow, 0), N_MONTHS)
     int startIdx = N_MONTHS - shown
     bool unified = displayMode == "Unified Panel"
@@ -524,64 +638,6 @@ if barstate.islast
 """
 
 
-def _chunks_of(items: Sequence, per: int = CHUNKS_PER_FUNCTION) -> List[List]:
-    groups = [list(items[i : i + per]) for i in range(0, len(items), per)]
-    return groups or [[]]
-
-
-def _circuit_funcs(bands: Dict[str, List[str]], limit: int) -> str:
-    """``f_cir_partN`` functions (<=6 chunks each) + ``f_lookupCircuit``."""
-    flat: List[Tuple[str, str]] = []
-    for label in BAND_ORDER:
-        for chunk in gen_circuits.build_chunks(sorted(bands.get(label, [])), limit):
-            flat.append((label, chunk))
-    out: List[str] = []
-    for index, group in enumerate(_chunks_of(flat), start=1):
-        lines = [f"f_cir_part{index}(sym) =>", '    string found = ""']
-        for label, chunk in group:
-            lines += [
-                '    if found == ""',
-                f'        if f_findInList(sym, "{chunk}")',
-                f'            found := "{label}"',
-            ]
-        lines.append("    found")
-        out.append("\n".join(lines))
-    parts = len(_chunks_of(flat))
-    lines = ["f_lookupCircuit(sym) =>", f"    string band = f_cir_part1(sym)"]
-    for index in range(2, parts + 1):
-        lines += [
-            '    if band == ""',
-            f"        band := f_cir_part{index}(sym)",
-        ]
-    lines.append("    band")
-    out.append("\n".join(lines))
-    return "\n\n".join(out)
-
-
-def _record_funcs(prefix: str, lookup: str, chunks: Sequence[str]) -> str:
-    """``f_<prefix>_partN`` functions (<=6 chunks each) + orchestrator."""
-    out: List[str] = []
-    for index, group in enumerate(_chunks_of(list(chunks)), start=1):
-        lines = [f"f_{prefix}_part{index}(sym) =>", '    string payload = ""']
-        for chunk in group:
-            lines += [
-                '    if payload == ""',
-                f'        payload := f_findRecord(sym, "{chunk}")',
-            ]
-        lines.append("    payload")
-        out.append("\n".join(lines))
-    parts = len(_chunks_of(list(chunks)))
-    lines = [f"{lookup}(sym) =>", f"    string payload = f_{prefix}_part1(sym)"]
-    for index in range(2, parts + 1):
-        lines += [
-            '    if payload == ""',
-            f"        payload := f_{prefix}_part{index}(sym)",
-        ]
-    lines.append("    payload")
-    out.append("\n".join(lines))
-    return "\n\n".join(out)
-
-
 def render_pine(
     bands: Dict[str, List[str]],
     circuits_updated: str,
@@ -591,9 +647,9 @@ def render_pine(
     limit: int = MAX_CHUNK_CHARS,
 ) -> Tuple[str, Dict[str, int]]:
     months = gen_mf_count.ledger_months(mf_ledger)[-gen_mf_count.MAX_MONTHS_EMBEDDED:]
-    mf_chunks = gen_mf_count.build_chunks(mf_records(mf_ledger, months), limit)
-    own_rows, own_quarter = ownership_rows(own_cache)
-    own_chunks = gen_ownership.build_payload_chunks(own_rows, limit)
+    _own_rows, own_quarter = ownership_rows(own_cache)
+    unified_records = build_unified_records(bands, mf_ledger, months, own_cache)
+    unified_chunks = build_unified_chunks(unified_records, limit)
 
     month_labels = (
         "array.from({})".format(
@@ -615,21 +671,18 @@ def render_pine(
         .replace("__GENERATED__", gen_mf_count.stamp(generated_ist))
         .replace("__N_MONTHS__", str(len(months)))
         .replace("__MONTH_LABELS__", month_labels)
-        .replace("__CIRCUITS_FUNCS__", _circuit_funcs(bands, limit))
-        .replace("__MF_FUNCS__", _record_funcs("mf", "f_lookupMf", mf_chunks))
-        .replace("__OWN_FUNCS__", _record_funcs("own", "f_lookupOwn", own_chunks))
+        .replace("__UNI_FUNCS__", _unified_funcs(unified_chunks))
     )
     stats = {
         "circuits": sum(counts.values()),
         "mf_held": len(mf_ledger.get("symbols") or {}),
-        "ownership": len(own_rows),
+        "ownership": len(_own_rows),
         "months": len(months),
-        "circuit_chunks": sum(
-            len(gen_circuits.build_chunks(sorted(bands.get(l, [])), limit))
-            for l in BAND_ORDER
-        ),
-        "mf_chunks": len(mf_chunks),
-        "own_chunks": len(own_chunks),
+        "circuit_chunks": len(unified_chunks),
+        "mf_chunks": len(unified_chunks),
+        "own_chunks": len(unified_chunks),
+        "unified_records": len(unified_records),
+        "unified_chunks": len(unified_chunks),
     }
     return pine, stats
 
@@ -681,9 +734,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     gen_circuits.write_atomic(out_path, pine)
     print(f"[combined] wrote {out_path} ({len(pine):,} chars)")
     print(
-        f"[combined]   circuits={stats['circuits']} ({stats['circuit_chunks']} chunks), "
-        f"mf held={stats['mf_held']} x {stats['months']} months ({stats['mf_chunks']} chunks), "
-        f"ownership={stats['ownership']} ({stats['own_chunks']} chunks)"
+        f"[combined]   unified records={stats['unified_records']} in "
+        f"{stats['unified_chunks']} chunks (circuits={stats['circuits']}, "
+        f"mf held={stats['mf_held']} x {stats['months']} months, "
+        f"ownership={stats['ownership']})"
     )
     return 0
 

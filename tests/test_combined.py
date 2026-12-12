@@ -98,35 +98,40 @@ def test_combined_forces_mf_vertical_when_stacked_or_unified():
 
 def test_combined_embeds_mf_milestones_and_unheld_logic():
     pine = _render()
-    assert "RELIANCE,658,653,672,665" in pine
-    assert "TCS,460,456,448,466" in pine
-    assert "INFY,612,602,594,587" in pine
-    assert "HDFCBANK,729,730,751,748" in pine
-    assert "SAKSOFT,0,0,1,1" in pine
-    assert "SKYWAYS,0,17,7,7" in pine
+    records = _decode_unified(pine)
+    assert records["RELIANCE"]["mf"] == [658, 653, 672, 665]
+    assert records["TCS"]["mf"] == [460, 456, 448, 466]
+    assert records["INFY"]["mf"] == [612, 602, 594, 587]
+    assert records["HDFCBANK"]["mf"] == [729, 730, 751, 748]
+    assert records["SAKSOFT"]["mf"] == [0, 0, 1, 1]
+    assert records["SKYWAYS"]["mf"] == [0, 17, 7, 7]
     assert "Jul-26" in pine and "Oct-26" in pine
-    # Unheld-but-valid NSE: no MF record, but membership comes from the
-    # embedded circuit universe (no standalone SEC block is duplicated).
-    mf_literals = "|".join(validate_outputs.function_literals(pine, "f_mf_part"))
-    assert "AAAUNHELD" not in mf_literals
+    # Unheld-but-valid NSE: AAAUNHELD is in the unified table (20% band,
+    # empty code) with NO MF field, so Pine renders a real "0"; a non-NSE
+    # ticker is absent entirely and renders "n/a". No SEC list is embedded.
+    assert records["AAAUNHELD"]["band_code"] == ""
+    assert records["AAAUNHELD"]["mf"] is None
+    assert "AAPL" not in records
     assert "SEC_CHUNKS" not in pine and "SEC0" not in pine
-    assert 'mfZero := mfShowZero and f_lookupCircuit(selSym) != ""' in pine
+    assert 'bandCode != "X" and not mfHeld' in pine
     assert 'held ? f_mfCell(payload, idx) : zero ? "0" : "n/a"' in pine
-    assert "AAPL" not in pine
 
 
 def test_combined_embeds_ownership_tenths_and_quarter():
     pine = _render()
-    assert "RELIANCE,500,105,52" in pine
-    assert "TCS,717,-1,81" in pine
+    records = _decode_unified(pine)
+    assert records["RELIANCE"]["own"] == [500, 105, 52]  # tenths, lossless
+    assert records["TCS"]["own"] == [717, -1, 81]
     assert 'OWN_QTR = "30-Sep-2026"' in pine
 
 
 def test_combined_circuits_universe_and_counts():
     pine = _render()
-    cir_literals = ",".join(validate_outputs.function_literals(pine, "f_cir_part"))
+    records = _decode_unified(pine)
     for token in ("RELIANCE", "TCS", "INFY", "HDFCBANK", "XYZNB"):
-        assert token in cir_literals
+        assert token in records
+    assert records["RELIANCE"]["band_code"] == "2"
+    assert records["XYZNB"]["band_code"] == "N"
     assert "N2 = 1" in pine and "N20 = 4" in pine and "NNB = 1" in pine
 
 
@@ -250,18 +255,45 @@ def test_combined_main_end_to_end_offline(tmp_path):
     assert rc == 0
     text = out.read_text(encoding="utf-8")
     assert text.startswith("//@version=6")
-    assert "RELIANCE,658,653,672,665" in text
+    assert _decode_unified(text)["RELIANCE"]["mf"] == [658, 653, 672, 665]
+
+
+def _decode_unified(pine: str) -> dict:
+    """Decode symbol -> {band_code, mf, own} from f_uni_part* literals.
+
+    ``mf`` is a list of ints (``-1`` = missing month) or ``None`` when the
+    record carries no MF field; ``own`` is tenths ``[p, f, d]`` or ``None``."""
+    records = {}
+    for literal in validate_outputs.function_literals(pine, "f_uni_part"):
+        for record in literal.split(";"):
+            if not record:
+                continue
+            fields = record.split("|")
+            symbol = fields[0]
+            mf_field = fields[2] if len(fields) > 2 else ""
+            own_field = fields[3] if len(fields) > 3 else ""
+            records[symbol] = {
+                "band_code": fields[1] if len(fields) > 1 else "",
+                "mf": (
+                    [gen_combined.decode_b62_pair(mf_field[i : i + 2]) for i in range(0, len(mf_field), 2)]
+                    if mf_field
+                    else None
+                ),
+                "own": (
+                    [gen_combined.decode_b62_pair(own_field[i : i + 2]) for i in range(0, 6, 2)]
+                    if own_field
+                    else None
+                ),
+            }
+    return records
 
 
 def _decode_mf_records(pine: str) -> dict:
-    """Decode symbol -> [monthly cells] from f_mf_part* function literals."""
-    records = {}
-    for literal in validate_outputs.function_literals(pine, "f_mf_part"):
-        for record in literal.split(";"):
-            if "," in record:
-                symbol, cells = record.split(",", 1)
-                records[symbol] = cells.split(",")
-    return records
+    return {
+        symbol: [str(v) for v in rec["mf"]]
+        for symbol, rec in _decode_unified(pine).items()
+        if rec["mf"] is not None
+    }
 
 
 def test_combined_milestones_decode_from_function_chunks():
@@ -295,3 +327,97 @@ def test_combined_inline_titles_follow_cw10026_rule():
     assert 'tooltip="5% circuit band"' in pine
     assert 'colB5 = input.color(#FF9800, ""' in pine
     assert validate_outputs.find_inline_title_violations(pine) == []
+
+
+def test_b62_round_trip_values():
+    for value in (0, 1, 17, 61, 62, 658, 751, 3842):
+        pair = gen_combined.encode_b62_pair(value)
+        assert len(pair) == 2
+        assert gen_combined.decode_b62_pair(pair) == value
+    assert gen_combined.encode_b62_pair(None) == ".."
+    assert gen_combined.decode_b62_pair("..") == -1
+    with pytest.raises(ValueError):
+        gen_combined.encode_b62_pair(3843)
+
+
+def _load_real_caches():
+    circuits_path = PROJECT_ROOT / "data" / "circuits_cache.json"
+    mf_path = PROJECT_ROOT / "data" / "mf_history.json"
+    shp_path = PROJECT_ROOT / "data" / "shp_cache.json"
+    if not (circuits_path.exists() and mf_path.exists() and shp_path.exists()):
+        pytest.skip("real caches not present")
+    bands, _updated = gen_combined.load_circuits(
+        circuits_path, PROJECT_ROOT / "output" / "nse_circuit_limit.pine"
+    )
+    mf_ledger = gen_mf_count.load_history(mf_path)
+    own_cache = json.loads(shp_path.read_text(encoding="utf-8"))
+    return bands, mf_ledger, own_cache
+
+
+def test_unified_round_trip_full_parity_with_real_caches():
+    bands, mf_ledger, own_cache = _load_real_caches()
+    pine = (PROJECT_ROOT / "output" / "nse_all_in_one.pine").read_text(encoding="utf-8")
+    records = _decode_unified(pine)
+    months = gen_mf_count.ledger_months(mf_ledger)[-gen_mf_count.MAX_MONTHS_EMBEDDED:]
+
+    # Universe: sorted union of all three sources, each ticker exactly once.
+    expected_symbols = set()
+    for label in gen_combined.BAND_ORDER:
+        expected_symbols.update(bands.get(label, []))
+    expected_symbols.update(mf_ledger.get("symbols") or {})
+    expected_symbols.update(own_cache)
+    assert set(records) == expected_symbols
+
+    label_by_code = {"": "20%", "2": "2%", "5": "5%", "1": "10%", "N": "No Band"}
+    mismatches = []
+    for symbol in expected_symbols:
+        decoded = records[symbol]
+        # Circuits band (X = absent from sec_list).
+        expected_label = next(
+            (label for label in gen_combined.BAND_ORDER if symbol in bands.get(label, [])),
+            None,
+        )
+        if expected_label is None:
+            if decoded["band_code"] != "X":
+                mismatches.append(f"{symbol}: band_code {decoded['band_code']} != X")
+        elif label_by_code.get(decoded["band_code"]) != expected_label:
+            mismatches.append(f"{symbol}: band {decoded['band_code']} != {expected_label}")
+        # MF monthly counts (-1 = missing month).
+        series = (mf_ledger.get("symbols") or {}).get(symbol)
+        if series is None:
+            if decoded["mf"] is not None:
+                mismatches.append(f"{symbol}: unexpected MF field")
+        else:
+            expected_mf = [
+                series[m] if isinstance(series.get(m), int) else -1 for m in months
+            ]
+            if decoded["mf"] != expected_mf:
+                mismatches.append(f"{symbol}: MF {decoded['mf']} != {expected_mf}")
+        # Ownership tenths (-1 = not reported).
+        entry = own_cache.get(symbol)
+        if not isinstance(entry, dict):
+            if decoded["own"] is not None:
+                mismatches.append(f"{symbol}: unexpected OWN field")
+        else:
+            expected_own = [gen_combined._tenths(entry.get(k)) for k in ("p", "f", "d")]
+            if decoded["own"] != expected_own:
+                mismatches.append(f"{symbol}: OWN {decoded['own']} != {expected_own}")
+    assert mismatches == []
+    assert "AAPL" not in records
+
+
+def test_ten_month_mf_history_stays_under_literal_budget():
+    bands, mf_ledger, own_cache = _load_real_caches()
+    # Extend the real ledger synthetically to a full 10 months.
+    extended = {"symbols": {}}
+    extra_months = ["2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06"]
+    for symbol, series in (mf_ledger.get("symbols") or {}).items():
+        merged = {month: series.get(month, 0) for month in extra_months}
+        merged.update(series)
+        extended["symbols"][symbol] = merged
+    pine, _stats = gen_combined.render_pine(
+        bands, "12-Dec-2026 13:09 IST", extended, own_cache, datetime.now(gen_mf_count.IST)
+    )
+    total = validate_outputs.total_literal_chars(pine)
+    assert total <= validate_outputs.COMBINED_MAX_LITERAL_CHARS
+    assert len(_decode_unified(pine)["RELIANCE"]["mf"]) == 10

@@ -54,6 +54,10 @@ MIN_SYMBOLS: Dict[str, int] = {
 
 COMBINED_MIN_MF_SYMBOLS = 1_000
 COMBINED_MIN_OWNERSHIP_SYMBOLS = 1_000
+# CE10117 token budget: TradingView compiles ~1 token per literal char, so
+# the combined bundle's total embedded literal chars stay well under the
+# 100,256-token ceiling even after MF history grows to 10 months.
+COMBINED_MAX_LITERAL_CHARS = 90_000
 
 # CE10295 (main body too long) prevention for the combined bundle: the
 # global scope may only hold indicator/inputs/constants/var tables and a
@@ -67,6 +71,36 @@ _CONST_DECL_RE = re.compile(r"(?m)^\s*const\s+\w+\s*=")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-&]*$")
 _INPUT_CALL_RE = re.compile(r"input\.(?:int|float)\s*\(")
 _CONTINUATION_RE = re.compile(r"(?:\+|\band\b|\bor\b|\?|:)\s*$")
+
+
+def total_literal_chars(text: str) -> int:
+    """Sum of all double-quoted literal lengths (CE10117 token proxy)."""
+    return sum(len(literal) for literal in _LITERAL_RE.findall(text))
+
+
+def _unified_records(text: str) -> List[List[str]]:
+    """Decoded unified records (field lists) from f_uni_part* literals."""
+    records: List[List[str]] = []
+    for literal in function_literals(text, "f_uni_part"):
+        for record in literal.split(";"):
+            if record:
+                fields = record.split("|")
+                if _SYMBOL_RE.match(fields[0]):
+                    records.append(fields)
+    return records
+
+
+def _unified_counts(text: str) -> Dict[str, int]:
+    counts = {"circuits": 0, "mf": 0, "ownership": 0}
+    for fields in _unified_records(text):
+        band = fields[1] if len(fields) > 1 else ""
+        if band != "X":
+            counts["circuits"] += 1
+        if len(fields) > 2 and fields[2] != "":
+            counts["mf"] += 1
+        if len(fields) > 3 and fields[3] != "":
+            counts["ownership"] += 1
+    return counts
 
 
 def longest_literal(text: str) -> int:
@@ -320,12 +354,7 @@ def count_symbols(target: str, text: str) -> int:
     """Count distinct embedded symbols for one indicator from its data blocks."""
     symbols = set()
     if target == "combined":
-        for literal in function_literals(text, "f_cir_part"):
-            for token in literal.split(","):
-                token = token.strip()
-                if token and _SYMBOL_RE.match(token):
-                    symbols.add(token)
-        return len(symbols)
+        return _unified_counts(text)["circuits"]
     if target == "circuits":
         for name in ("CH_B2", "CH_B5", "CH_B10", "CH_B20", "CH_BNB"):
             for literal in _block_literals(text, name):
@@ -358,6 +387,7 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
         "chars": 0,
         "longest_literal": 0,
         "const_count": 0,
+        "total_literal_chars": 0,
         "symbols": 0,
         "min_symbols": MIN_SYMBOLS[target],
         "errors": [],
@@ -380,6 +410,7 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
         return row
 
     row["chars"] = len(text)
+    row["total_literal_chars"] = total_literal_chars(text)
     row["longest_literal"] = longest_literal(text)
     row["const_count"] = count_const_declarations(text)
     row["symbols"] = count_symbols(target, text)
@@ -391,6 +422,11 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
     if row["longest_literal"] > MAX_LITERAL_CHARS:  # type: ignore[operator]
         errors.append(
             f"longest literal {row['longest_literal']} > {MAX_LITERAL_CHARS}"
+        )
+    if target == "combined" and row["total_literal_chars"] > COMBINED_MAX_LITERAL_CHARS:  # type: ignore[operator]
+        errors.append(
+            f"total literal chars {row['total_literal_chars']} > "
+            f"{COMBINED_MAX_LITERAL_CHARS} (CE10117 token budget)"
         )
     if row["const_count"]:  # type: ignore[arg-type]
         errors.append(f"{row['const_count']} const declaration(s)")
@@ -429,8 +465,9 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
                 f"function {func_name} holds >{MAX_LARGE_LITERALS_PER_FUNCTION} "
                 "large literals (CE10295 risk)"
             )
-        mf_symbols = _record_symbols(text, "f_mf_part")
-        own_symbols = _record_symbols(text, "f_own_part")
+        unified = _unified_counts(text)
+        mf_symbols = unified["mf"]
+        own_symbols = unified["ownership"]
         row["mf_symbols"] = mf_symbols
         row["own_symbols"] = own_symbols
         if mf_symbols < COMBINED_MIN_MF_SYMBOLS:
@@ -467,14 +504,14 @@ def select_targets(target: str) -> List[str]:
 
 def render_markdown(rows: Sequence[Dict[str, object]]) -> str:
     lines = [
-        "| File | Characters | Longest literal | const | Symbols | Min symbols | Status |",
-        "|---|---|---|---|---|---|---|",
+        "| File | Characters | Longest literal | Literal chars | const | Symbols | Min symbols | Status |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         status = "✅ PASS" if row["ok"] else "❌ FAIL: " + "; ".join(row["errors"])  # type: ignore[arg-type]
         lines.append(
             f"| {row['file']} | {row['chars']} | {row['longest_literal']} "
-            f"| {row['const_count']} | {row['symbols']} | {row['min_symbols']} | {status} |"
+            f"| {row.get('total_literal_chars', 0)} | {row['const_count']} | {row['symbols']} | {row['min_symbols']} | {status} |"
         )
     return "\n".join(lines) + "\n"
 
