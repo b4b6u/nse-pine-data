@@ -1,0 +1,245 @@
+"""Unit tests for scripts/gen_combined.py (the offline All-in-One bundle).
+
+Everything here is synthetic and offline: small band maps, a tiny MF ledger
+and a tiny SHP cache are rendered in-memory; no real data file is touched.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+
+import gen_circuits  # noqa: E402
+import gen_combined  # noqa: E402
+import gen_mf_count  # noqa: E402
+import validate_outputs  # noqa: E402
+
+BANDS = {
+    "2%": ["RELIANCE"],
+    "5%": ["TCS"],
+    "10%": ["INFY"],
+    "20%": ["HDFCBANK", "SAKSOFT", "SKYWAYS", "AAAUNHELD"],
+    "No Band": ["XYZNB"],
+}
+
+MF_LEDGER = {
+    "symbols": {
+        "RELIANCE": {"2026-07": 658, "2026-08": 653, "2026-09": 672, "2026-10": 665},
+        "TCS": {"2026-07": 460, "2026-08": 456, "2026-09": 448, "2026-10": 466},
+        "INFY": {"2026-07": 612, "2026-08": 602, "2026-09": 594, "2026-10": 587},
+        "HDFCBANK": {"2026-07": 729, "2026-08": 730, "2026-09": 751, "2026-10": 748},
+        "SAKSOFT": {"2026-07": 0, "2026-08": 0, "2026-09": 1, "2026-10": 1},
+        "SKYWAYS": {"2026-07": 0, "2026-08": 17, "2026-09": 7, "2026-10": 7},
+    }
+}
+
+OWN_CACHE = {
+    "RELIANCE": {"p": 50.0, "f": 10.5, "d": 5.2, "q": "30-Sep-2026"},
+    "TCS": {"p": 71.7, "f": None, "d": 8.1, "q": "30-Sep-2026"},
+    "INFY": {"p": 0.0, "f": 15.0, "d": 20.0, "q": "30-Sep-2026"},
+}
+
+
+def _render() -> str:
+    pine, _stats = gen_combined.render_pine(
+        BANDS,
+        "12-Dec-2026 13:09 IST",
+        MF_LEDGER,
+        OWN_CACHE,
+        datetime.now(gen_mf_count.IST),
+    )
+    return pine
+
+
+def test_combined_header_and_size_guards():
+    pine = _render()
+    assert pine.startswith("//@version=6")
+    assert "overlay=true" in pine.splitlines()[10]
+    assert len(pine) < 150_000
+    assert validate_outputs.longest_literal(pine) <= 2_500
+    assert validate_outputs.count_const_declarations(pine) == 0
+    assert validate_outputs.find_input_option_clashes(pine) == []
+    assert validate_outputs.find_bad_continuations(pine) == []
+
+
+def test_combined_defaults_and_input_names():
+    pine = _render()
+    assert 'displayMode = input.string("Separate Tables"' in pine
+    assert 'cirPos = input.string("Top Right"' in pine
+    assert 'mfPos = input.string("Bottom Right"' in pine
+    assert 'ownPos = input.string("Bottom Left"' in pine
+    assert 'unifiedPos = input.string("Top Right"' in pine
+    for name in ("showCircuits", "showMf", "showOwnership", "mfMonthsToShow", "mfLayoutMode"):
+        assert re.search(rf"{name} = input\.", pine), name
+    # Rolling history can grow to 10 embedded months in the bundle too.
+    assert "options=[4, 6, 8, 10]" in pine
+
+
+def test_combined_forces_mf_vertical_when_stacked_or_unified():
+    pine = _render()
+    assert re.search(r'mfVert1 = stacked1 or mfLayoutMode == "Vertical"', pine)
+    assert "unified = displayMode == \"Unified Panel\"" in pine
+    assert pine.count("draw_mf_vertical") >= 3  # one call site per slot
+
+
+def test_combined_embeds_mf_milestones_and_unheld_logic():
+    pine = _render()
+    assert "RELIANCE,658,653,672,665" in pine
+    assert "TCS,460,456,448,466" in pine
+    assert "INFY,612,602,594,587" in pine
+    assert "HDFCBANK,729,730,751,748" in pine
+    assert "SAKSOFT,0,0,1,1" in pine
+    assert "SKYWAYS,0,17,7,7" in pine
+    assert "Jul-26" in pine and "Oct-26" in pine
+    # Unheld-but-valid NSE: no MF record, but membership comes from the
+    # embedded circuit universe (no standalone SEC block is duplicated).
+    assert "AAAUNHELD," not in pine.split("MF_CHUNKS")[1].split("OW_CHUNKS")[0]
+    assert "SEC_CHUNKS" not in pine
+    assert "mfZero := mfShowZero and in_circuits(sym)" in pine
+    assert 'mfHeld ? mf_cell(mfPayload, idx) : mfZero ? "0" : "n/a"' in pine
+    assert "AAPL" not in pine
+
+
+def test_combined_embeds_ownership_tenths_and_quarter():
+    pine = _render()
+    assert "RELIANCE,500,105,52" in pine
+    assert "TCS,717,-1,81" in pine
+    assert 'OWN_QTR = "30-Sep-2026"' in pine
+
+
+def test_combined_circuits_universe_and_counts():
+    pine = _render()
+    for token in ("RELIANCE,", "TCS,", "INFY,", "HDFCBANK,", '"XYZNB"'):
+        assert token in pine
+    assert "N2 = 1" in pine and "N20 = 4" in pine and "NNB = 1" in pine
+
+
+def test_load_circuits_prefers_cache(tmp_path):
+    cache = tmp_path / "circuits_cache.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "updated_ist": "01-Jan-2026 09:15 IST",
+                "counts": {"2%": 1},
+                "symbols": {"RELIANCE": "2%", "TCS": "5%"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bands, updated = gen_combined.load_circuits(cache, tmp_path / "missing.pine")
+    assert bands["2%"] == ["RELIANCE"]
+    assert bands["5%"] == ["TCS"]
+    assert updated == "01-Jan-2026 09:15 IST"
+
+
+def test_load_circuits_falls_back_to_standalone_pine(tmp_path):
+    small = {band: ["AAA", "BBB"] for band in gen_circuits.BANDS}
+    pine_path = tmp_path / "nse_circuit_limit.pine"
+    pine_path.write_text(
+        gen_circuits.render_pine(
+            bands=small,
+            chunks={b: gen_circuits.build_chunks(small[b]) for b in small},
+            generated_ist=datetime.now(gen_mf_count.IST),
+            source="test",
+        ),
+        encoding="utf-8",
+    )
+    bands, _updated = gen_combined.load_circuits(tmp_path / "absent.json", pine_path)
+    assert bands["2%"] == ["AAA", "BBB"]
+    assert bands["No Band"] == ["AAA", "BBB"]
+
+
+def test_load_circuits_missing_everything_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        gen_combined.load_circuits(tmp_path / "a.json", tmp_path / "b.pine")
+
+
+def test_circuits_cache_write_and_resolve_paths(tmp_path):
+    out = tmp_path / "output" / "nse_circuit_limit.pine"
+    resolved = gen_circuits.resolve_cache_path(None, out)
+    assert resolved == tmp_path / "data" / "circuits_cache.json"
+
+    elsewhere = tmp_path / "elsewhere" / "x.pine"
+    assert gen_circuits.resolve_cache_path(None, elsewhere) == (
+        tmp_path / "elsewhere" / "circuits_cache.json"
+    )
+    assert gen_circuits.resolve_cache_path("custom.json", elsewhere) == Path("custom.json")
+
+    cache = tmp_path / "circuits_cache.json"
+    gen_circuits.write_circuits_cache(
+        cache, BANDS_TO_BAND_KEYS, datetime.now(gen_mf_count.IST)
+    )
+    payload = json.loads(cache.read_text(encoding="utf-8"))
+    assert payload["symbols"]["RELIANCE"] == "2%"
+    assert payload["counts"] == {"2%": 1, "5%": 1, "10%": 1, "20%": 4, "No Band": 1}
+
+
+# gen_circuits band keys are "2"/"5"/...; the cache stores display labels.
+BANDS_TO_BAND_KEYS = {
+    "2": ["RELIANCE"],
+    "5": ["TCS"],
+    "10": ["INFY"],
+    "20": ["HDFCBANK", "SAKSOFT", "SKYWAYS", "AAAUNHELD"],
+    "No Band": ["XYZNB"],
+}
+
+
+def test_combined_validator_counts_and_floors(tmp_path):
+    path = tmp_path / "nse_all_in_one.pine"
+    path.write_text(_render(), encoding="utf-8")
+    row = validate_outputs.validate_file(path, "combined")
+    assert row["symbols"] == 8  # circuit universe
+    assert row["mf_symbols"] == 6
+    assert row["own_symbols"] == 3
+    # Tiny synthetic data trips only the coverage floors, never the
+    # Separate-default / forced-vertical structural checks.
+    assert all("floor" in error for error in row["errors"])
+
+
+def test_combined_main_end_to_end_offline(tmp_path):
+    circuits_cache = tmp_path / "circuits_cache.json"
+    circuits_cache.write_text(
+        json.dumps(
+            {
+                "updated_ist": "12-Dec-2026 13:09 IST",
+                "symbols": {
+                    symbol: label
+                    for label, members in BANDS.items()
+                    for symbol in members
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    mf_history = tmp_path / "mf_history.json"
+    mf_history.write_text(json.dumps(MF_LEDGER), encoding="utf-8")
+    shp_cache = tmp_path / "shp_cache.json"
+    shp_cache.write_text(json.dumps(OWN_CACHE), encoding="utf-8")
+    out = tmp_path / "nse_all_in_one.pine"
+
+    rc = gen_combined.main(
+        [
+            "--circuits-cache",
+            str(circuits_cache),
+            "--circuits-pine",
+            str(tmp_path / "missing.pine"),
+            "--mf-history",
+            str(mf_history),
+            "--shp-cache",
+            str(shp_cache),
+            "--out",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    text = out.read_text(encoding="utf-8")
+    assert text.startswith("//@version=6")
+    assert "RELIANCE,658,653,672,665" in text

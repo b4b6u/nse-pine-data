@@ -14,7 +14,7 @@ generators and GitHub Actions both rely on:
 
 Usage::
 
-    python scripts/validate_outputs.py [--target circuits|ownership|mf|all]
+    python scripts/validate_outputs.py [--target circuits|ownership|mf|combined|all]
                                        [--output-dir DIR]
                                        [--markdown-summary]
 
@@ -40,13 +40,20 @@ TARGET_FILES: Dict[str, str] = {
     "circuits": "nse_circuit_limit.pine",
     "ownership": "nse_fund_ownership.pine",
     "mf": "nse_mf_count.pine",
+    "combined": "nse_all_in_one.pine",
 }
 
+# For "combined" the headline count is the embedded circuit universe; the
+# MF-held and ownership floors are enforced separately in validate_file.
 MIN_SYMBOLS: Dict[str, int] = {
     "circuits": 3_000,
     "ownership": 1_000,
     "mf": 1_000,
+    "combined": 3_000,
 }
+
+COMBINED_MIN_MF_SYMBOLS = 1_000
+COMBINED_MIN_OWNERSHIP_SYMBOLS = 1_000
 
 _LITERAL_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 _CONST_DECL_RE = re.compile(r"(?m)^\s*const\s+\w+\s*=")
@@ -104,12 +111,19 @@ def find_input_option_clashes(text: str) -> List[int]:
 
 def find_bad_continuations(text: str) -> List[int]:
     """Line numbers ending in an operator whose next line is indented by 0
-    or a multiple of 4 spaces (Pine v6 CE10156)."""
+    or a multiple of 4 spaces (Pine v6 CE10156).
+
+    Comment lines are exempt: a header comment ending in ':' is prose, not
+    a Pine continuation."""
     bad: List[int] = []
     lines = text.splitlines()
     for index, line in enumerate(lines[:-1]):
+        if line.lstrip().startswith("//"):
+            continue
         if _CONTINUATION_RE.search(line):
             nxt = lines[index + 1]
+            if nxt.lstrip().startswith("//"):
+                continue
             indent = len(nxt) - len(nxt.lstrip(" "))
             if indent % 4 == 0:
                 bad.append(index + 1)
@@ -133,9 +147,27 @@ def _block_literals(text: str, name: str) -> List[str]:
     return _LITERAL_RE.findall(match.group(1))
 
 
+def _record_symbols(text: str, block: str) -> int:
+    symbols = set()
+    for literal in _block_literals(text, block):
+        for record in literal.split(";"):
+            symbol = record.split(",")[0].strip()
+            if symbol and _SYMBOL_RE.match(symbol):
+                symbols.add(symbol)
+    return len(symbols)
+
+
 def count_symbols(target: str, text: str) -> int:
     """Count distinct embedded symbols for one indicator from its data blocks."""
     symbols = set()
+    if target == "combined":
+        for name in ("CIR_B2", "CIR_B5", "CIR_B10", "CIR_B20", "CIR_BNB"):
+            for literal in _block_literals(text, name):
+                for token in literal.split(","):
+                    token = token.strip()
+                    if token and _SYMBOL_RE.match(token):
+                        symbols.add(token)
+        return len(symbols)
     if target == "circuits":
         for name in ("CH_B2", "CH_B5", "CH_B10", "CH_B20", "CH_BNB"):
             for literal in _block_literals(text, name):
@@ -218,13 +250,40 @@ def validate_file(path: Path, target: str) -> Dict[str, object]:
         errors.append(
             f"only {row['symbols']} symbols (< {MIN_SYMBOLS[target]} floor)"
         )
+    if target == "combined":
+        mf_symbols = _record_symbols(text, "MF_CHUNKS")
+        own_symbols = _record_symbols(text, "OW_CHUNKS")
+        row["mf_symbols"] = mf_symbols
+        row["own_symbols"] = own_symbols
+        if mf_symbols < COMBINED_MIN_MF_SYMBOLS:
+            errors.append(
+                f"only {mf_symbols} MF symbols (< {COMBINED_MIN_MF_SYMBOLS} floor)"
+            )
+        if own_symbols < COMBINED_MIN_OWNERSHIP_SYMBOLS:
+            errors.append(
+                f"only {own_symbols} ownership symbols "
+                f"(< {COMBINED_MIN_OWNERSHIP_SYMBOLS} floor)"
+            )
+        for var_name, default_pos in (
+            ("cirPos", "Top Right"),
+            ("mfPos", "Bottom Right"),
+            ("ownPos", "Bottom Left"),
+        ):
+            if not re.search(
+                rf'{var_name} = input\.string\("{default_pos}"', text
+            ):
+                errors.append(f'{var_name} Separate-mode default "{default_pos}" missing')
+        if not re.search(r'mfVert\d = stacked\d or mfLayoutMode == "Vertical"', text):
+            errors.append("stacked/unified MF forced-Vertical logic missing")
+        if 'displayMode = input.string("Separate Tables"' not in text:
+            errors.append('displayMode default "Separate Tables" missing')
     row["ok"] = not errors
     return row
 
 
 def select_targets(target: str) -> List[str]:
     if target == "all":
-        return ["circuits", "ownership", "mf"]
+        return ["circuits", "ownership", "mf", "combined"]
     return [target]
 
 
@@ -248,7 +307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--target",
-        choices=["circuits", "ownership", "mf", "all"],
+        choices=["circuits", "ownership", "mf", "combined", "all"],
         default="all",
         help="which indicator(s) to validate (default: all)",
     )

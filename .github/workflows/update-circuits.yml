@@ -48,17 +48,24 @@ jobs:
           python scripts/validate_outputs.py --target circuits --markdown-summary >> "$GITHUB_STEP_SUMMARY"
           pytest -q
 
+      - name: Rebuild All-in-One bundle from local caches (offline)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python scripts/gen_combined.py
+          python scripts/validate_outputs.py --target combined --markdown-summary >> "$GITHUB_STEP_SUMMARY"
+
       - name: Commit and push if changed
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CHANGED=$(git status --porcelain -- output/nse_circuit_limit.pine)
+          CHANGED=$(git status --porcelain -- data/circuits_cache.json output/nse_circuit_limit.pine output/nse_all_in_one.pine)
           if [ -z "$CHANGED" ]; then
-            echo "No changes to output/nse_circuit_limit.pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            echo "No changes to circuits cache, circuit-limit Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          git add output/nse_circuit_limit.pine
+          git add data/circuits_cache.json output/nse_circuit_limit.pine output/nse_all_in_one.pine
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(circuits): update circuit-limit Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do

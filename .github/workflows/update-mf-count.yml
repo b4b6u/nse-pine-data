@@ -126,6 +126,17 @@ jobs:
             echo "pine_ok=false" >> "$GITHUB_OUTPUT"
           fi
 
+          # 3. Rebuild the All-in-One bundle offline from the (possibly
+          #    salvaged) caches; keep it only if the combined gate passes.
+          if python scripts/gen_combined.py && python scripts/validate_outputs.py --target combined --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
+            echo "combined_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::All-in-One bundle failed to rebuild/validate; restoring the previous good file."
+            echo "## ⚠️ All-in-One Pine failed rebuild/validation — previous good output restored" >> "$GITHUB_STEP_SUMMARY"
+            git checkout -- output/nse_all_in_one.pine
+            echo "combined_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
           if [ "$FETCH_OUTCOME" != "success" ]; then
             echo "## ⚠️ MF fetcher exited non-zero (outcome: $FETCH_OUTCOME); salvaged any valid ledger progress above." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -140,12 +151,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CHANGED=$(git status --porcelain -- data/mf_history.json output/nse_mf_count.pine)
+          CHANGED=$(git status --porcelain -- data/mf_history.json output/nse_mf_count.pine output/nse_all_in_one.pine)
           if [ -z "$CHANGED" ]; then
-            echo "No changes to data/mf_history.json or output/nse_mf_count.pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            echo "No changes to data/mf_history.json, MF Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          git add data/mf_history.json output/nse_mf_count.pine
+          git add data/mf_history.json output/nse_mf_count.pine output/nse_all_in_one.pine
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(mf): update MF scheme-count ledger and Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do

@@ -111,6 +111,17 @@ jobs:
             git checkout -- output/nse_fund_ownership.pine
             echo "pine_ok=false" >> "$GITHUB_OUTPUT"
           fi
+          # Rebuild the All-in-One bundle offline from the (possibly
+          # salvaged) caches; keep it only if the combined gate passes.
+          if python scripts/gen_combined.py && python scripts/validate_outputs.py --target combined --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
+            echo "combined_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::All-in-One bundle failed to rebuild/validate; restoring the previous good file."
+            echo "## ⚠️ All-in-One Pine failed rebuild/validation — previous good output restored" >> "$GITHUB_STEP_SUMMARY"
+            git checkout -- output/nse_all_in_one.pine
+            echo "combined_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
           if [ "$FETCH_OUTCOME" != "success" ]; then
             echo "## ⚠️ Ownership fetcher exited non-zero (outcome: $FETCH_OUTCOME); salvaged any valid cache progress above." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -125,12 +136,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CHANGED=$(git status --porcelain -- data/shp_cache.json output/nse_fund_ownership.pine)
+          CHANGED=$(git status --porcelain -- data/shp_cache.json output/nse_fund_ownership.pine output/nse_all_in_one.pine)
           if [ -z "$CHANGED" ]; then
-            echo "No changes to data/shp_cache.json or output/nse_fund_ownership.pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            echo "No changes to data/shp_cache.json, ownership Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          git add data/shp_cache.json output/nse_fund_ownership.pine
+          git add data/shp_cache.json output/nse_fund_ownership.pine output/nse_all_in_one.pine
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(ownership): update shareholding cache and Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do

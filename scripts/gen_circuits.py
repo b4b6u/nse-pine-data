@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import os
 import re
 import sys
@@ -64,6 +65,7 @@ MIN_SYMBOLS_DEFAULT = 1000
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = PROJECT_ROOT / "output" / "nse_circuit_limit.pine"
+DEFAULT_CACHE = PROJECT_ROOT / "data" / "circuits_cache.json"
 
 # NSE symbols are upper-case alphanumerics plus a few punctuation marks
 # (e.g. M&M).  Anything else is dropped so it can never break a Pine literal.
@@ -402,11 +404,46 @@ def write_atomic(path: Path, text: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def resolve_cache_path(cache_arg: str | None, out_path: Path) -> Path:
+    """Where the circuits cache goes: explicit ``--cache`` wins; the default
+    ``output/*.pine`` location maps to the sibling ``data/`` tree, and any
+    other output path keeps its cache beside it (keeps tests hermetic)."""
+    if cache_arg:
+        return Path(cache_arg)
+    if out_path.parent.name == "output":
+        return out_path.parent.parent / "data" / "circuits_cache.json"
+    return out_path.parent / "circuits_cache.json"
+
+
+def write_circuits_cache(path: Path, bands: Mapping, generated_ist: datetime) -> None:
+    """Persist ``{updated_ist, counts, symbols}`` deterministically (sorted)."""
+    symbols: Dict[str, str] = {}
+    counts: Dict[str, int] = {}
+    for band in BANDS:
+        members = sorted(bands.get(band, []))
+        counts[BAND_LABELS[band]] = len(members)
+        for symbol in members:
+            symbols[symbol] = BAND_LABELS[band]
+    payload = {
+        "updated_ist": generated_ist.astimezone(IST).strftime("%d-%b-%Y %H:%M IST"),
+        "counts": counts,
+        "symbols": {symbol: symbols[symbol] for symbol in sorted(symbols)},
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(payload, indent=1, sort_keys=True) + "\n")
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate output/nse_circuit_limit.pine from NSE sec_list.csv"
     )
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="output .pine path")
+    parser.add_argument(
+        "--cache",
+        default=None,
+        help="circuits cache JSON path (default: data/circuits_cache.json "
+        "next to the output tree, or beside --out elsewhere)",
+    )
     parser.add_argument("--url", default=CSV_URL, help="CSV source URL")
     parser.add_argument("--timeout", type=int, default=60, help="HTTP timeout (s)")
     parser.add_argument(
@@ -474,14 +511,22 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
         return 1
 
+    generated = datetime.now(IST)
     pine = render_pine(
         bands=bands,
         chunks=chunks,
-        generated_ist=datetime.now(IST),
+        generated_ist=generated,
         source=args.url,
         limit=args.chunk_size,
     )
     write_atomic(out_path, pine)
+
+    cache_path = resolve_cache_path(args.cache, out_path)
+    try:
+        write_circuits_cache(cache_path, bands, generated)
+        print(f"[circuits] wrote cache {cache_path} ({total} symbols)")
+    except OSError as exc:  # noqa: BLE001 - cache is a convenience, Pine is the artefact
+        print(f"[circuits] WARNING: cannot write cache {cache_path}: {exc}", file=sys.stderr)
 
     print(f"[circuits] wrote {out_path}  ({len(pine):,} chars)")
     for band in BANDS:
