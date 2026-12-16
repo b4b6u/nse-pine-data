@@ -472,15 +472,21 @@ def ledger_months(ledger: Mapping) -> List[str]:
 
 
 def save_history(path: Path, ledger: Mapping) -> None:
-    """Trim to the last :data:`MAX_MONTHS_KEPT` months and write atomically."""
+    """Trim to the promoted months and write atomically.
+
+    Series entries for unpromoted (partial trailing) months are dropped
+    too, keeping the invariant ``series months ⊆ months``: those values
+    are simply re-fetched by the next run, which returns the trailing
+    four months again."""
     months = ledger_months(ledger)
     oldest = months[0] if len(months) >= MAX_MONTHS_KEPT else None
+    allowed = set(months)
     symbols = {}
     for symbol, series in sorted(ledger.get("symbols", {}).items()):
         kept = {
             month: count
             for month, count in series.items()
-            if oldest is None or month >= oldest
+            if month in allowed and (oldest is None or month >= oldest)
         }
         if kept:
             symbols[symbol] = kept
