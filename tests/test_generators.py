@@ -1277,14 +1277,38 @@ def test_mf_history_covers_the_full_nse_universe():
 
     resolved = len(ledger["symbols"]) + len(ledger["unheld"])
     assert resolved >= 1700, f"only {resolved} of ~1799 NSE symbols resolved"
-    latest_month = ledger["months"][-1]
+    # Judge each marquee symbol by ITS latest month: a partial trailing
+    # month (promoted by a limited/interrupted fetch) must not make the
+    # whole ledger look incomplete -- those values stay in the series and
+    # promote once coverage completes (see ledger_months).
     for symbol in ("RELIANCE", "TCS", "INFY", "HDFCBANK"):
         assert symbol in ledger["symbols"], f"{symbol} missing from the ledger"
-        latest = ledger["symbols"][symbol][latest_month]
+        series = ledger["symbols"][symbol]
+        latest = series[max(series)]
         assert 50 <= latest <= 5000, f"{symbol} latest count implausible: {latest}"
     # SAKSOFT was the symbol that used to fall out of the fetch entirely.
     assert "SAKSOFT" in ledger["symbols"], "SAKSOFT missing from the ledger"
-    assert latest_month in ledger["symbols"]["SAKSOFT"]
-    assert 0 <= ledger["symbols"]["SAKSOFT"][latest_month] <= 50
+    saksoft = ledger["symbols"]["SAKSOFT"]
+    assert 0 <= saksoft[max(saksoft)] <= 50
     # Deep history: the rolling ledger should hold more than one month.
     assert len(ledger["months"]) >= 4
+
+
+def test_ledger_months_prunes_partial_trailing_month():
+    symbols = {
+        f"SYM{i}": {"2026-07": 1, "2026-08": 1, "2026-09": 1, "2026-10": 1}
+        for i in range(10)
+    }
+    # A limited fetch adds November to only 2 of 10 symbols: not promoted.
+    symbols["SYM0"]["2026-11"] = 5
+    symbols["SYM1"]["2026-11"] = 6
+    assert gen_mf_count.ledger_months({"symbols": symbols}) == [
+        "2026-07", "2026-08", "2026-09", "2026-10",
+    ]
+    # Once coverage completes (>= 50%), the month promotes automatically
+    # and the earlier partial values are retained.
+    for i in range(2, 10):
+        symbols[f"SYM{i}"]["2026-11"] = 7
+    months = gen_mf_count.ledger_months({"symbols": symbols})
+    assert months[-1] == "2026-11"
+    assert symbols["SYM0"]["2026-11"] == 5

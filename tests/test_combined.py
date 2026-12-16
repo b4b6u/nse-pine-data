@@ -526,3 +526,30 @@ def test_pine_semantics_simulation_matches_real_outputs():
         assert simulated["own"] == expected["own"], symbol
         assert simulated["band_code"] == expected["band_code"], symbol
     assert _sim_lookup_unified("AAPL", chunks) == ""
+
+
+def test_circuits_refresh_auto_rebuilds_combined(tmp_path, monkeypatch):
+    """A default-output circuits refresh must never leave the bundle stale."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    synthetic_bands = {
+        "2": ["RELIANCE"], "5": [], "10": [], "20": ["TCS"], "No Band": [],
+    }
+    monkeypatch.setattr(gen_circuits, "DEFAULT_OUT", out_dir / "nse_circuit_limit.pine")
+    monkeypatch.setattr(gen_combined, "DEFAULT_OUT", out_dir / "nse_all_in_one.pine")
+    monkeypatch.setattr(gen_circuits, "fetch_sec_list_csv", lambda **kw: "unused")
+    monkeypatch.setattr(gen_circuits, "parse_sec_list", lambda text: synthetic_bands)
+
+    rc = gen_circuits.main(["--min-symbols", "1"])
+    assert rc == 0
+    combined = out_dir / "nse_all_in_one.pine"
+    assert combined.exists()
+    assert (out_dir / "data" / "circuits_cache.json").exists() or (
+        tmp_path / "data" / "circuits_cache.json"
+    ).exists()
+
+    # --no-combined suppresses the rebuild (hermetic/test runs).
+    combined.unlink()
+    rc = gen_circuits.main(["--min-symbols", "1", "--no-combined"])
+    assert rc == 0
+    assert not combined.exists()

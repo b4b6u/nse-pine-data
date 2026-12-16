@@ -798,6 +798,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="output .pine path")
     parser.add_argument("--cache", default=str(DEFAULT_CACHE), help="cache JSON path")
+    parser.add_argument(
+        "--no-combined",
+        action="store_true",
+        help="do not rebuild output/nse_all_in_one.pine afterwards "
+        "(default: rebuilt automatically when writing the default output)",
+    )
     parser.add_argument("--timeout", type=int, default=60, help="HTTP timeout (s)")
     parser.add_argument("--workers", type=int, default=6, help="parallel downloads")
     parser.add_argument(
@@ -962,6 +968,16 @@ def main(argv: Iterable[str] | None = None) -> int:
     print(f"[ownership]   FII missing      : {unknown_fii}")
     print(f"[ownership]   DII missing      : {unknown_dii}")
     print(f"[ownership]   cache            : {cache_path}")
+
+    # Keep the All-in-One bundle in lock-step with the fresh cache so a
+    # standalone ownership refresh can never leave stale outputs behind.
+    if not args.no_combined and out_path == DEFAULT_OUT:
+        try:
+            import gen_combined
+
+            gen_combined.rebuild_after_refresh(shp_cache=cache_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ownership] WARNING: All-in-One auto-rebuild skipped: {exc}", file=sys.stderr)
     return 0
 
 

@@ -445,6 +445,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         "next to the output tree, or beside --out elsewhere)",
     )
     parser.add_argument("--url", default=CSV_URL, help="CSV source URL")
+    parser.add_argument(
+        "--no-combined",
+        action="store_true",
+        help="do not rebuild output/nse_all_in_one.pine afterwards "
+        "(default: rebuilt automatically when writing the default output)",
+    )
     parser.add_argument("--timeout", type=int, default=60, help="HTTP timeout (s)")
     parser.add_argument(
         "--min-symbols",
@@ -534,6 +540,16 @@ def main(argv: Iterable[str] | None = None) -> int:
             f"[circuits]   band {BAND_LABELS[band]:>7}: "
             f"{len(bands[band]):>4} symbols in {len(chunks[band]):>2} chunk(s)"
         )
+
+    # Keep the All-in-One bundle in lock-step with the fresh cache so a
+    # standalone circuits refresh can never leave stale outputs behind.
+    if not args.no_combined and out_path == DEFAULT_OUT:
+        try:
+            import gen_combined
+
+            gen_combined.rebuild_after_refresh(circuits_cache=cache_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[circuits] WARNING: All-in-One auto-rebuild skipped: {exc}", file=sys.stderr)
     return 0
 
 

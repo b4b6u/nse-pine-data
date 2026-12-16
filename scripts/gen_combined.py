@@ -688,6 +688,36 @@ def render_pine(
     return pine, stats
 
 
+def rebuild_after_refresh(
+    circuits_cache: Path | None = None,
+    mf_history: Path | None = None,
+    shp_cache: Path | None = None,
+    out: Path | None = None,
+) -> bool:
+    """Best-effort All-in-One rebuild after a standalone generator refresh.
+
+    Called by gen_circuits/gen_mf_count/gen_ownership mains (only when they
+    wrote to their default output path) so refreshing any single source can
+    never leave the bundle stale against the on-disk caches -- the skew that
+    broke the parity tests and the scheduled circuits workflow.  Failures
+    are reported but never fail the standalone generator itself."""
+    args: List[str] = []
+    if circuits_cache is not None:
+        args += ["--circuits-cache", str(circuits_cache)]
+    if mf_history is not None:
+        args += ["--mf-history", str(mf_history)]
+    if shp_cache is not None:
+        args += ["--shp-cache", str(shp_cache)]
+    if out is not None:
+        args += ["--out", str(out)]
+    print("[combined] refreshing All-in-One bundle from local caches ...")
+    try:
+        return main(args) == 0
+    except Exception as exc:  # noqa: BLE001 - bundle is a convenience here
+        print(f"[combined] WARNING: auto-rebuild failed: {exc}", file=sys.stderr)
+        return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build output/nse_all_in_one.pine from local caches (zero network)"

@@ -448,12 +448,27 @@ def load_history(path: Path) -> dict:
     }
 
 
+MONTH_PROMOTION_COVERAGE = 0.5
+
+
 def ledger_months(ledger: Mapping) -> List[str]:
-    """Every month in the ledger, oldest first, capped at the retention window."""
-    return sorted(
-        {month for series in ledger.get("symbols", {}).values() for month in series},
-        key=month_key_sort,
-    )[-MAX_MONTHS_KEPT:]
+    """Every promoted month in the ledger, oldest first.
+
+    A trailing month only counts once at least half of held symbols carry
+    it: a partial/interrupted fetch (e.g. ``--limit 10``) must not promote
+    a near-empty month into the embedded window, where every other stock
+    would show a gap.  Per-symbol values for an unpromoted month stay in
+    the ledger and promote automatically once coverage completes."""
+    symbols = ledger.get("symbols", {}) or {}
+    counts: Dict[str, int] = {}
+    for series in symbols.values():
+        for month in series:
+            counts[month] = counts.get(month, 0) + 1
+    months = sorted(counts, key=month_key_sort)
+    threshold = max(1, int(MONTH_PROMOTION_COVERAGE * len(symbols) + 0.999))
+    while len(months) > 1 and counts[months[-1]] < threshold:
+        months.pop()
+    return months[-MAX_MONTHS_KEPT:]
 
 
 def save_history(path: Path, ledger: Mapping) -> None:
@@ -1047,6 +1062,12 @@ def main(argv: Iterable[str] | None = None) -> int:
                         help="do not write the ledger while fetching")
     parser.add_argument("--refresh-sec", action="store_true",
                         help="refresh sec_list.csv even if one is already stored")
+    parser.add_argument(
+        "--no-combined",
+        action="store_true",
+        help="do not rebuild output/nse_all_in_one.pine afterwards "
+        "(default: rebuilt automatically when writing the default output)",
+    )
     parser.add_argument("--from-cache-only", action="store_true",
                         help="render from the ledger without any downloads")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1168,6 +1189,16 @@ def main(argv: Iterable[str] | None = None) -> int:
     print(f"[mf-count]   zero-held (NSE) : {sizing['zero']} "
           f"({sizing['sec_chunks']} chunk(s))")
     print(f"[mf-count]   history ledger  : {history_path}")
+
+    # Keep the All-in-One bundle in lock-step with the fresh ledger so a
+    # standalone MF refresh can never leave stale outputs behind.
+    if not args.no_combined and out_path == DEFAULT_OUT:
+        try:
+            import gen_combined
+
+            gen_combined.rebuild_after_refresh(mf_history=history_path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[mf-count] WARNING: All-in-One auto-rebuild skipped: {exc}", file=sys.stderr)
     return 0
 
 
