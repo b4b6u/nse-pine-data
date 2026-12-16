@@ -3,8 +3,8 @@
   "10%": 206,
   "2%": 37,
   "20%": 2298,
-  "5%": 536,
-  "No Band": 566
+  "5%": 538,
+  "No Band": 567
  },
  "symbols": {
   "20MICRONS": "20%",
@@ -1026,6 +1026,7 @@
   "FELDVR": "5%",
   "FELIX": "20%",
   "FERMENTA": "20%",
+  "FIBE": "20%",
   "FIBERWEB": "20%",
   "FIDEL": "20%",
   "FIEMIND": "20%",
@@ -1765,6 +1766,7 @@
   "KRISHCA": "20%",
   "KRISHIVAL": "20%",
   "KRISHNADEF": "20%",
+  "KRISHNAGVK": "20%",
   "KRITI": "20%",
   "KRITIKA": "20%",
   "KRITINUT": "20%",
@@ -1793,6 +1795,7 @@
   "LAKPRE": "5%",
   "LAKSHMIMIL": "20%",
   "LAKSHYA": "10%",
+  "LALBABA": "10%",
   "LALITHAA": "10%",
   "LALPATHLAB": "20%",
   "LAMBODHARA": "20%",
@@ -2593,7 +2596,7 @@
   "QUALITY30": "No Band",
   "QUESS": "20%",
   "QUESTLAB": "20%",
-  "QUICKHEAL": "10%",
+  "QUICKHEAL": "5%",
   "QUICKTOUCH": "5%",
   "QUINT": "5%",
   "QUINTEGRA": "2%",
@@ -2925,7 +2928,7 @@
   "SHEMAROO": "20%",
   "SHERA": "20%",
   "SHERVANI": "5%",
-  "SHETHJI": "20%",
+  "SHETHJI": "5%",
   "SHIGAN": "20%",
   "SHILCTECH": "20%",
   "SHILGRAVQ": "20%",
@@ -3216,7 +3219,6 @@
   "TAALTECH": "20%",
   "TAC": "5%",
   "TAINWALCHM": "20%",
-  "TAJGVK": "20%",
   "TAKE": "5%",
   "TALBROAUTO": "20%",
   "TAMBOLIIN": "20%",
@@ -3577,6 +3579,7 @@
   "WANBURY": "20%",
   "WATERBASE": "20%",
   "WATRANA": "20%",
+  "WCART-RE": "No Band",
   "WCIL": "20%",
   "WEALTH": "20%",
   "WEBELSOLAR": "20%",
@@ -3651,5 +3654,5 @@
   "ZYDUSLIFE": "No Band",
   "ZYDUSWELL": "20%"
  },
- "updated_ist": "16-Dec-2026 15:18 IST"
+ "updated_ist": "17-Dec-2026 03:23 IST"
 }
