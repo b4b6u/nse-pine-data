@@ -20,10 +20,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -41,19 +41,27 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python scripts/gen_circuits.py
 
-      - name: Validate circuits output and run tests
+      - name: Validate circuits output
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python scripts/validate_outputs.py --target circuits --markdown-summary >> "$GITHUB_STEP_SUMMARY"
-          pytest -q
 
+      # The All-in-One bundle MUST be rebuilt from the freshly downloaded
+      # circuits cache BEFORE pytest runs: the parity tests compare the
+      # committed Pine files against the on-disk caches, so testing with a
+      # stale bundle fails whenever NSE listings change (Dec 15/16 outage).
       - name: Rebuild All-in-One bundle from local caches (offline)
         env:
           PYTHONIOENCODING: utf-8
         run: |
           python scripts/gen_combined.py
           python scripts/validate_outputs.py --target combined --markdown-summary >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run tests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: pytest -q
 
       - name: Commit and push if changed
         shell: bash
@@ -66,6 +74,10 @@ jobs:
             exit 0
           fi
           git add data/circuits_cache.json output/nse_circuit_limit.pine output/nse_all_in_one.pine
+          if git diff --cached --quiet; then
+            echo "Nothing staged after git add; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(circuits): update circuit-limit Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do

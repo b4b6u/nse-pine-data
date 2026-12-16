@@ -38,10 +38,10 @@ jobs:
     timeout-minutes: 240
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -157,6 +157,10 @@ jobs:
             exit 0
           fi
           git add data/mf_history.json output/nse_mf_count.pine output/nse_all_in_one.pine
+          if git diff --cached --quiet; then
+            echo "Nothing staged after git add; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(mf): update MF scheme-count ledger and Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do
