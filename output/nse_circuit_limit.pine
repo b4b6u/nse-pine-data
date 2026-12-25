@@ -3,7 +3,7 @@
 // NSE CIRCUIT LIMITS (DAILY PRICE BANDS) - AUTO GENERATED, DO NOT EDIT
 // --------------------------------------------------------------------------
 // Source    : https://nsearchives.nseindia.com/content/equities/sec_list.csv
-// Generated : 25-Dec-2026 01:08 IST
+// Generated : 26-Dec-2026 00:55 IST
 // Symbols   : 3673 (band 2%=31, 5%=555, 10%=218, 20%=2298, none=571)
 // Rebuild   : python scripts/gen_circuits.py
 //
@@ -37,7 +37,7 @@ grpSym = "Symbol"
 symIn = input.string("", "Symbol override", tooltip="Leave blank to use the chart symbol", group=grpSym)
 
 // --------------------------- Constants ------------------------------------
-UPDATED_IST = "25-Dec-2026 01:08 IST"
+UPDATED_IST = "26-Dec-2026 00:55 IST"
 N2 = 31
 N5 = 555
 N10 = 218
