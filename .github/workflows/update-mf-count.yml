@@ -2,10 +2,20 @@ name: Update MF Scheme Count
 
 on:
   schedule:
-    # 06:00 IST on the 12th, 16th and 20th (after Rupeevest's monthly refresh)
-    - cron: '30 0 12,16,20 * *'
+    # 06:00 IST daily on the 10th-20th (SEBI's monthly MF portfolio disclosure
+    # window: filings are due by the 10th and trickle in through the 20th).
+    - cron: '30 0 10-20 * *'
   workflow_dispatch:
     inputs:
+      force_refresh:
+        description: "Force-refresh every symbol for the latest upstream month"
+        required: false
+        default: false
+        type: boolean
+      target_month:
+        description: "Explicit YYYY-MM to fetch (blank = auto-probe latest)"
+        required: false
+        default: ""
       workers:
         description: "Parallel fetch workers"
         required: false
@@ -35,7 +45,7 @@ jobs:
   update:
     name: Fetch MF scheme counts and regenerate Pine
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 360
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -60,8 +70,10 @@ jobs:
         run: |
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           COUNT=$(python -c "import json; print(len(json.load(open('data/mf_history.json'))['symbols']))")
+          MONTH=$(python -c "import json; d=json.load(open('data/mf_history.json')); print((d.get('months') or ['none'])[-1])")
           echo "symbols=$COUNT" >> "$GITHUB_OUTPUT"
-          echo "Baseline data/mf_history.json: $COUNT held symbols at $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "month=$MONTH" >> "$GITHUB_OUTPUT"
+          echo "Baseline data/mf_history.json: $MONTH, $COUNT held symbols at $(git rev-parse --short HEAD)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run MF fetcher
         id: fetch
@@ -73,9 +85,17 @@ jobs:
           INPUT_LIMIT: ${{ inputs.limit }}
           INPUT_BACKFILL: ${{ inputs.backfill_min_months }}
           INPUT_FROM_CACHE_ONLY: ${{ inputs.from_cache_only }}
+          INPUT_FORCE: ${{ inputs.force_refresh }}
+          INPUT_TARGET_MONTH: ${{ inputs.target_month }}
         run: |
-          ARGS=(--workers "${INPUT_WORKERS:-2}" --attempts 2 --max-passes 3)
+          ARGS=(--workers "${INPUT_WORKERS:-2}" --attempts 2 --max-passes 3 --refresh-if-stale --scheme-flows-out data/mf_scheme_flows.json)
           python -u scripts/gen_mf_count.py --help >/dev/null  # sanity: CLI present
+          if [ "$INPUT_FORCE" = "true" ]; then
+            ARGS+=(--force-latest)
+          fi
+          if [ -n "$INPUT_TARGET_MONTH" ]; then
+            ARGS+=(--target-month "$INPUT_TARGET_MONTH")
+          fi
           if [ "$INPUT_FROM_CACHE_ONLY" = "true" ]; then
             ARGS+=(--from-cache-only)
           else
@@ -97,6 +117,7 @@ jobs:
           BASELINE_SYMBOLS: ${{ steps.baseline.outputs.symbols }}
           FETCH_OUTCOME: ${{ steps.fetch.outcome }}
         run: |
+          echo "flows_ok=true" >> "$GITHUB_OUTPUT"
           # 1. Keep data/mf_history.json only if it is valid JSON and did not shrink.
           python - <<'PY'
           import json, os, sys
@@ -114,6 +135,17 @@ jobs:
           if [ "$(grep '^data_ok=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)" != "true" ]; then
             echo "::warning::data/mf_history.json invalid or shrunk; restoring the committed version."
             git checkout -- data/mf_history.json
+          fi
+
+          # 1b. Validate data/mf_scheme_flows.json if present (restore on failure).
+          if [ -f data/mf_scheme_flows.json ]; then
+            if python scripts/update_mf_scheme_flows.py --validate-only --out data/mf_scheme_flows.json; then
+              echo "flows_ok=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::data/mf_scheme_flows.json failed validation; restoring committed version."
+              git checkout -- data/mf_scheme_flows.json || true
+              echo "flows_ok=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
           # 2. Keep the regenerated Pine only if the validation gate passes.
@@ -151,12 +183,14 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CHANGED=$(git status --porcelain -- data/mf_history.json output/nse_mf_count.pine output/nse_all_in_one.pine)
+          CHANGED=$(git status --porcelain -- data/mf_history.json data/mf_scheme_flows.json data/failed_symbols.json output/nse_mf_count.pine output/nse_all_in_one.pine)
           if [ -z "$CHANGED" ]; then
-            echo "No changes to data/mf_history.json, MF Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
+            echo "No changes to data/mf_history.json, data/mf_scheme_flows.json, MF Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           git add data/mf_history.json output/nse_mf_count.pine output/nse_all_in_one.pine
+          [ -f data/mf_scheme_flows.json ] && git add data/mf_scheme_flows.json
+          [ -f data/failed_symbols.json ] && git add data/failed_symbols.json
           if git diff --cached --quiet; then
             echo "Nothing staged after git add; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -164,7 +198,7 @@ jobs:
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(mf): update MF scheme-count ledger and Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do
-            if git pull --rebase origin main && git push origin HEAD:main; then
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
               exit 0
             fi
             echo "Push attempt $attempt failed; retrying..." >&2
@@ -172,3 +206,23 @@ jobs:
           done
           echo "Failed to push after 3 attempts." >&2
           exit 1
+
+      - name: Fail on validation failure
+        if: steps.protect.outputs.pine_ok != 'true' || steps.protect.outputs.combined_ok != 'true' || steps.protect.outputs.flows_ok != 'true'
+        shell: bash
+        run: |
+          echo "::error::Validation failed (pine_ok=${{ steps.protect.outputs.pine_ok }}, combined_ok=${{ steps.protect.outputs.combined_ok }}, flows_ok=${{ steps.protect.outputs.flows_ok }})."
+          exit 1
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mf-count-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            mf_run.log
+            data/failed_symbols.json
+            data/mf_history.json
+            data/mf_scheme_flows.json

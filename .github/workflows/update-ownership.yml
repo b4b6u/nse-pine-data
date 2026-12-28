@@ -2,10 +2,19 @@ name: Update Fund Ownership
 
 on:
   schedule:
-    # 19:30 IST on the 22nd & 29th of Jan/Apr/Jul/Oct (after SEBI's 21-day SHP deadline)
-    - cron: '0 14 22,29 1,4,7,10 *'
+    # 19:30 IST on the 21st-29th of Jan/Apr/Jul/Oct (after SEBI's 21-day SHP deadline)
+    - cron: '0 14 21-29 1,4,7,10 *'
   workflow_dispatch:
     inputs:
+      force_refresh:
+        description: "Ignore the XBRL cache and re-download all filings"
+        required: false
+        default: false
+        type: boolean
+      target_month:
+        description: "Accepted for uniformity; the latest filing quarter is auto-detected"
+        required: false
+        default: ""
       limit:
         description: "Only process the first N symbols (0 = all)"
         required: false
@@ -15,7 +24,7 @@ on:
         required: false
         default: "2"
       refresh:
-        description: "Ignore the XBRL cache and re-download filings"
+        description: "Legacy alias of force_refresh"
         required: false
         default: false
         type: boolean
@@ -31,7 +40,7 @@ jobs:
   update:
     name: Fetch shareholding patterns and regenerate Pine
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -67,12 +76,13 @@ jobs:
           INPUT_LIMIT: ${{ inputs.limit }}
           INPUT_WORKERS: ${{ inputs.workers }}
           INPUT_REFRESH: ${{ inputs.refresh }}
+          INPUT_FORCE: ${{ inputs.force_refresh }}
         run: |
-          ARGS=(--workers "${INPUT_WORKERS:-2}")
+          ARGS=(--workers "${INPUT_WORKERS:-2}" --refresh-if-stale)
           if [ -n "$INPUT_LIMIT" ] && [ "$INPUT_LIMIT" != "0" ]; then
             ARGS+=(--limit "$INPUT_LIMIT")
           fi
-          if [ "$INPUT_REFRESH" = "true" ]; then
+          if [ "$INPUT_REFRESH" = "true" ] || [ "$INPUT_FORCE" = "true" ]; then
             ARGS+=(--refresh)
           fi
           echo "Running: python -u scripts/gen_ownership.py ${ARGS[*]}"
@@ -149,7 +159,7 @@ jobs:
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(ownership): update shareholding cache and Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do
-            if git pull --rebase origin main && git push origin HEAD:main; then
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
               exit 0
             fi
             echo "Push attempt $attempt failed; retrying..." >&2
@@ -157,3 +167,21 @@ jobs:
           done
           echo "Failed to push after 3 attempts." >&2
           exit 1
+
+      - name: Fail on validation failure
+        if: steps.protect.outputs.pine_ok != 'true' || steps.protect.outputs.combined_ok != 'true'
+        shell: bash
+        run: |
+          echo "::error::Validation failed (pine_ok=${{ steps.protect.outputs.pine_ok }}, combined_ok=${{ steps.protect.outputs.combined_ok }})."
+          exit 1
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ownership-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            ownership_run.log
+            data/shp_cache.json

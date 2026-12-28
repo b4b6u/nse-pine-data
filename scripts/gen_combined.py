@@ -740,6 +740,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[combined] ERROR: cannot load local caches: {exc}", file=sys.stderr)
         return 2
 
+    # Non-destructive cache validation: never overwrite a good bundle with one
+    # built from a missing/empty source cache.  The existing output is kept.
+    problems: List[str] = []
+    if not any(bands.get(label) for label in BAND_ORDER):
+        problems.append("circuits cache/pine has no symbols")
+    if not isinstance(mf_ledger, dict) or not mf_ledger.get("symbols"):
+        problems.append("mf_history cache has no symbols")
+    elif not gen_mf_count.ledger_months(mf_ledger):
+        problems.append("mf_history cache has no usable months")
+    if not isinstance(own_cache, dict) or not own_cache:
+        problems.append("shp_cache is empty or not an object")
+    if problems:
+        print(
+            "[combined] ERROR: invalid local caches (" + "; ".join(problems) + "); "
+            "keeping existing output untouched",
+            file=sys.stderr,
+        )
+        return 2
+
     pine, stats = render_pine(
         bands,
         circuits_updated,

@@ -506,13 +506,14 @@ def test_pine_semantics_simulation_synthetic_milestones():
 def test_pine_semantics_simulation_matches_real_outputs():
     pine = (PROJECT_ROOT / "output" / "nse_all_in_one.pine").read_text(encoding="utf-8")
     chunks = validate_outputs.function_literals(pine, "f_uni_part")
+    # Ledger months 2026-07 .. 2026-11 (latest upstream disclosure Nov-26).
     expected_mf = {
-        "RELIANCE": [658, 653, 672, 665],
-        "TCS": [460, 456, 448, 466],
-        "INFY": [612, 602, 594, 587],
-        "HDFCBANK": [729, 730, 751, 748],
-        "SAKSOFT": [0, 0, 1, 1],
-        "SKYWAYS": [0, 17, 7, 7],
+        "RELIANCE": [658, 656, 675, 665, 677],
+        "TCS": [460, 460, 449, 466, 488],
+        "INFY": [612, 601, 593, 586, 595],
+        "HDFCBANK": [729, 727, 748, 745, 755],
+        "SAKSOFT": [0, 0, 1, 1, 1],
+        "SKYWAYS": [0, 17, 7, 7, 7],
     }
     reference = _decode_unified(pine)
     for symbol, expected in expected_mf.items():

@@ -109,6 +109,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = PROJECT_ROOT / "output" / "nse_mf_count.pine"
 DEFAULT_HISTORY = PROJECT_ROOT / "data" / "mf_history.json"
 LEGACY_CACHE = PROJECT_ROOT / "data" / "mf_count_cache.json"
+DEFAULT_RETRY_QUEUE = PROJECT_ROOT / "data" / "failed_symbols.json"
 
 SYMBOL_RE = re.compile(r"^[A-Z0-9&.\-]{1,20}$")
 CSRF_RE = re.compile(r"""name=["']csrf-token["']\s+content=["']([^"']+)["']""")
@@ -503,6 +504,88 @@ def save_history(path: Path, ledger: Mapping) -> None:
         write_atomic(path, json.dumps(payload, separators=(",", ":"), sort_keys=True))
     except OSError as exc:
         print(f"[mf-count] WARNING: cannot write history {path}: {exc}", file=sys.stderr)
+        return
+    _mirror_legacy_cache(path, months, symbols)
+
+
+def _mirror_legacy_cache(path: Path, months: Sequence[str], symbols: Mapping[str, Mapping[str, int]]) -> None:
+    """Keep the legacy single-month ``mf_count_cache.json`` in step with the ledger.
+
+    Downstream code still falls back to this file, so leaving it frozen on an
+    old month would surface stale scheme counts for any symbol missing from the
+    rolling ledger.  ``f`` (Rupeevest fincode) is preserved from the old file
+    when known.
+    """
+    if not months:
+        return
+    legacy_path = Path(path).with_name("mf_count_cache.json")
+    try:
+        old = json.loads(legacy_path.read_text(encoding="utf-8"))
+        if not isinstance(old, dict):
+            old = {}
+    except (OSError, ValueError):
+        old = {}
+    latest = months[-1]
+    prev = months[-2] if len(months) >= 2 else None
+    mirror: Dict[str, dict] = {}
+    for symbol, series in symbols.items():
+        cur = series.get(latest)
+        if not isinstance(cur, int):
+            continue
+        entry: Dict[str, object] = {
+            "c": cur,
+            "m1": month_label(latest),
+        }
+        prv = series.get(prev) if prev else None
+        if isinstance(prv, int):
+            entry["p"] = prv
+            entry["m2"] = month_label(prev)
+            entry["mom"] = cur - prv
+        old_entry = old.get(symbol)
+        if isinstance(old_entry, dict) and isinstance(old_entry.get("f"), int):
+            entry["f"] = old_entry["f"]
+        mirror[symbol] = entry
+    if mirror:
+        try:
+            write_atomic(legacy_path, json.dumps(mirror, separators=(",", ":"), sort_keys=True))
+        except OSError as exc:
+            print(f"[mf-count] WARNING: cannot write legacy cache {legacy_path}: {exc}", file=sys.stderr)
+
+
+def save_retry_queue(path: Path, failures: Mapping[str, str], offered: int) -> None:
+    """Write the machine-readable retry queue of symbols still unresolved.
+
+    Removed when the queue is empty so a healthy run leaves no stale artefact.
+    """
+    path = Path(path)
+    if not failures:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    payload = {
+        "generated_ist": stamp(ist_now()),
+        "offered": offered,
+        "count": len(failures),
+        "symbols": {symbol: str(failures[symbol])[:200] for symbol in sorted(failures)},
+    }
+    try:
+        write_atomic(path, json.dumps(payload, indent=1, sort_keys=True))
+    except OSError as exc:
+        print(f"[mf-count] WARNING: cannot write retry queue {path}: {exc}", file=sys.stderr)
+
+
+def load_retry_queue(path: Path) -> List[str]:
+    """Symbols recorded in the retry queue ([] when missing or corrupt)."""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    symbols = raw.get("symbols") if isinstance(raw, dict) else None
+    if not isinstance(symbols, dict):
+        return []
+    return sorted(s for s in symbols if isinstance(s, str) and SYMBOL_RE.match(s))
 
 
 def merge_months(ledger: dict, symbol: str, months: Mapping[str, int]) -> int:
@@ -576,6 +659,27 @@ def select_backfill(
     }
 
 
+def probe_latest_source_month(
+    entries: Mapping[str, int],
+    timeout: Tuple[int, int] | int = REQUEST_TIMEOUT,
+) -> str | None:
+    """Probe one liquid stock to detect the newest month served upstream."""
+    for candidate in ("RELIANCE", "HDFCBANK", "TCS", "INFY"):
+        fincode = entries.get(candidate)
+        if not fincode:
+            continue
+        try:
+            detail = fetch_detail(candidate, fincode, timeout=timeout, attempts=2)
+        except Exception:  # noqa: BLE001
+            continue
+        if not detail:
+            continue
+        months = sorted(extract_months(detail), key=month_key_sort)
+        if months:
+            return months[-1]
+    return None
+
+
 def resolve_symbols(
     entries: Mapping[str, int],
     ledger: dict,
@@ -588,6 +692,11 @@ def resolve_symbols(
     history_path: Path | None = DEFAULT_HISTORY,
     backfill_min_months: int = 0,
     limit: int = 0,
+    target_month: str | None = None,
+    scheme_flows_out: Path | None = None,
+    scheme_flows_min_symbols: int = MIN_SYMBOLS_DEFAULT,
+    retry_failed: bool = False,
+    retry_queue_path: Path | None = DEFAULT_RETRY_QUEUE,
 ) -> Tuple[Dict[str, int], int]:
     """Resolve scheme counts for every stock, retrying up to ``max_passes``.
 
@@ -606,6 +715,16 @@ def resolve_symbols(
         pending = list(select_backfill(entries, ledger, backfill_min_months))
     elif refresh:
         pending = list(all_symbols)
+    elif retry_failed:
+        queued = set(load_retry_queue(retry_queue_path)) if retry_queue_path else set()
+        pending = [symbol for symbol in all_symbols if symbol in queued]
+        if not pending:
+            pending = list(all_symbols)
+    elif target_month and is_month_key(target_month):
+        pending = [
+            symbol for symbol in all_symbols
+            if target_month not in (ledger["symbols"].get(symbol) or {})
+        ]
     else:
         pending = [
             symbol for symbol in all_symbols if not ledger["symbols"].get(symbol)
@@ -618,6 +737,21 @@ def resolve_symbols(
     transient = 0
     lock = threading.Lock()
     state = {"done": 0, "since_flush": 0, "started": time.time()}
+    flows_mod = None
+    flows_ledger: dict | None = None
+    if scheme_flows_out is not None:
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import update_mf_scheme_flows as _flows_mod
+
+            flows_mod = _flows_mod
+            flows_ledger = _flows_mod.load_scheme_flows(Path(scheme_flows_out))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[mf-count] WARNING: scheme flows piggyback disabled: {exc}", file=sys.stderr)
+            flows_mod = None
+            flows_ledger = None
 
     def resolved() -> int:
         return sum(1 for symbol in ledger["symbols"] if symbol in entries)
@@ -633,6 +767,15 @@ def resolve_symbols(
         }
         if history_path is not None:
             save_history(history_path, ledger)
+        if scheme_flows_out is not None and flows_mod is not None and flows_ledger is not None:
+            ok, errs = flows_mod.save_scheme_flows(
+                Path(scheme_flows_out),
+                flows_ledger,
+                min_symbols=scheme_flows_min_symbols,
+                allow_partial=False,
+            )
+            if not ok and errs:
+                print(f"[mf-count] scheme flows pending validation: {errs[0]}", flush=True)
         elapsed = max(time.time() - state["started"], 1e-6)
         rate = state["done"] / elapsed
         eta = (total - state["done"]) / rate / 60 if rate > 0 else float("inf")
@@ -653,6 +796,7 @@ def resolve_symbols(
             time.sleep(pause)
 
         failed: List[str] = []
+        failed_errors: Dict[str, str] = {}
         attempted += len(pending)
         state["done"] = 0
         state["since_flush"] = 0
@@ -674,6 +818,7 @@ def resolve_symbols(
                     with lock:
                         transient += 1
                         failed.append(symbol)
+                        failed_errors[symbol] = f"{type(exc).__name__}: {exc}"
                     print(f"[mf-count] {symbol}: {exc}", file=sys.stderr, flush=True)
                 else:
                     with lock:
@@ -686,6 +831,10 @@ def resolve_symbols(
                                 merge_months(ledger, symbol, months)
                                 if symbol in ledger["unheld"]:
                                     ledger["unheld"] = sorted(set(ledger["unheld"]) - {symbol})
+                                if flows_mod is not None and flows_ledger is not None:
+                                    extracted = flows_mod.extract_scheme_flows(detail)
+                                    if extracted is not None:
+                                        flows_mod.merge_symbol_flow(flows_ledger, symbol, extracted)
                             else:
                                 ledger["unheld"] = sorted(set(ledger["unheld"]) | {symbol})
                 with lock:
@@ -706,10 +855,20 @@ def resolve_symbols(
 
         coverage = len([s for s in all_symbols if ledger["symbols"].get(s)]) / max(1, len(all_symbols))
         pending = failed
+        if retry_queue_path is not None:
+            remaining_errors = {
+                s: failed_errors.get(s, "unresolved after pass")
+                for s in pending
+            }
+            if pass_no >= max(1, max_passes) or coverage >= min_coverage:
+                save_retry_queue(retry_queue_path, remaining_errors, len(all_symbols))
         flush(f"pass {pass_no}/{max_passes} complete: {coverage * 100:.1f}% resolved")
         if coverage >= min_coverage:
             print(f"[mf-count] coverage target {min_coverage * 100:.0f}% reached", flush=True)
             break
+
+    if retry_queue_path is not None and not pending:
+        save_retry_queue(retry_queue_path, {}, len(all_symbols))
 
     stats = {
         "fetched": resolved(),
@@ -1059,6 +1218,25 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--chunk-size", type=int, default=MAX_CHUNK_CHARS,
                         help="max characters per emitted string literal")
     parser.add_argument("--refresh", action="store_true", help="re-fetch resolved symbols")
+    parser.add_argument("--force-latest", action="store_true",
+                        help="alias for --refresh-if-stale: always probe upstream and "
+                             "fetch every symbol missing the newest month")
+    parser.add_argument(
+        "--refresh-if-stale",
+        action="store_true",
+        help="probe upstream for a newer month and fetch any symbols missing it",
+    )
+    parser.add_argument("--target-month", default="",
+                        help="fetch every symbol missing this YYYY-MM month")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="only retry symbols listed in data/failed_symbols.json")
+    parser.add_argument("--retry-queue", default=str(DEFAULT_RETRY_QUEUE),
+                        help="path for the machine-readable failed-symbol retry queue")
+    parser.add_argument(
+        "--scheme-flows-out",
+        default="",
+        help="optional path to also emit data/mf_scheme_flows.json in the same pass",
+    )
     parser.add_argument("--backfill-min-months", type=int, default=0,
                         help="only re-fetch held ledger symbols with fewer than N "
                              "recorded months (e.g. 4 backfills the legacy-migrated "
@@ -1117,6 +1295,42 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.limit:
             print(f"[mf-count] --limit applied: first {args.limit} targeted symbols")
 
+        target_month: str | None = None
+        refresh_if_stale = args.refresh_if_stale or args.force_latest
+
+        if args.target_month:
+            if not is_month_key(args.target_month):
+                return _keep_existing(out_path, f"invalid --target-month {args.target_month!r}")
+            target_month = args.target_month
+            print(f"[mf-count] explicit target month: {target_month}", flush=True)
+
+        if target_month is None and refresh_if_stale and not args.refresh and not args.backfill_min_months:
+            local_months = ledger_months(ledger)
+            local_latest = local_months[-1] if local_months else None
+            upstream_latest = probe_latest_source_month(entries, timeout=request_timeout)
+            print(
+                f"[mf-count] freshness probe: local={local_latest or 'none'} "
+                f"upstream={upstream_latest or 'unknown'}",
+                flush=True,
+            )
+            if upstream_latest and (not local_latest or upstream_latest > local_latest):
+                target_month = upstream_latest
+                print(
+                    f"[mf-count] newer month {upstream_latest} detected; "
+                    f"fetching symbols missing {upstream_latest}",
+                    flush=True,
+                )
+            elif upstream_latest and args.scheme_flows_out:
+                # If scheme flows file is missing/empty, still refresh once to seed it.
+                flows_p = Path(args.scheme_flows_out)
+                if not flows_p.exists() or flows_p.stat().st_size < 1000:
+                    target_month = upstream_latest
+                    print(
+                        f"[mf-count] scheme flows file missing/incomplete; "
+                        f"fetching symbols for {upstream_latest}",
+                        flush=True,
+                    )
+
         started = time.time()
         stats, attempted = resolve_symbols(
             entries,
@@ -1130,6 +1344,11 @@ def main(argv: Iterable[str] | None = None) -> int:
             history_path=None if args.no_flush else history_path,
             backfill_min_months=args.backfill_min_months,
             limit=args.limit,
+            target_month=target_month,
+            scheme_flows_out=Path(args.scheme_flows_out) if args.scheme_flows_out else None,
+            scheme_flows_min_symbols=args.min_symbols,
+            retry_failed=args.retry_failed,
+            retry_queue_path=Path(args.retry_queue),
         )
         elapsed = time.time() - started
         print(f"[mf-count] resolved {stats['fetched']}/{len(entries)} symbols "

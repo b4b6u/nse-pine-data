@@ -5,6 +5,16 @@ on:
     # 19:00 IST, Monday-Friday (after NSE publishes sec_list.csv)
     - cron: '30 13 * * 1-5'
   workflow_dispatch:
+    inputs:
+      force_refresh:
+        description: "Force-refresh circuit bands from live sec_list.csv"
+        required: false
+        default: true
+        type: boolean
+      target_month:
+        description: "Accepted for uniformity; circuits always use the live NSE list"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -17,7 +27,7 @@ jobs:
   update:
     name: Regenerate circuit-limit Pine
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -39,7 +49,13 @@ jobs:
       - name: Regenerate circuit limits from NSE sec_list.csv
         env:
           PYTHONIOENCODING: utf-8
-        run: python scripts/gen_circuits.py
+          INPUT_FORCE: ${{ inputs.force_refresh }}
+        run: |
+          ARGS=()
+          if [ "${INPUT_FORCE:-true}" = "true" ]; then
+            ARGS+=(--force-latest)
+          fi
+          python -u scripts/gen_circuits.py "${ARGS[@]}" 2>&1 | tee circuits_run.log
 
       - name: Validate circuits output
         env:
@@ -81,7 +97,7 @@ jobs:
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(circuits): update circuit-limit Pine ($IST) [skip ci]"
           for attempt in 1 2 3; do
-            if git pull --rebase origin main && git push origin HEAD:main; then
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
               exit 0
             fi
             echo "Push attempt $attempt failed; retrying..." >&2
@@ -89,3 +105,14 @@ jobs:
           done
           echo "Failed to push after 3 attempts." >&2
           exit 1
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: circuits-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            circuits_run.log
+            data/circuits_cache.json

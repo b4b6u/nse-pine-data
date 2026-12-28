@@ -446,6 +446,16 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     parser.add_argument("--url", default=CSV_URL, help="CSV source URL")
     parser.add_argument(
+        "--refresh-if-stale",
+        action="store_true",
+        help="accepted for workflow/menu uniformity; circuits always fetch live",
+    )
+    parser.add_argument(
+        "--force-latest",
+        action="store_true",
+        help="alias for --refresh-if-stale",
+    )
+    parser.add_argument(
         "--no-combined",
         action="store_true",
         help="do not rebuild output/nse_all_in_one.pine afterwards "

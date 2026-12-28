@@ -820,6 +820,16 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     parser.add_argument("--refresh", action="store_true", help="ignore the XBRL cache")
     parser.add_argument(
+        "--refresh-if-stale",
+        action="store_true",
+        help="probe the filing index for a newer quarter and refresh only when newer",
+    )
+    parser.add_argument(
+        "--force-latest",
+        action="store_true",
+        help="alias for --refresh-if-stale",
+    )
+    parser.add_argument(
         "--min-symbols",
         type=int,
         default=MIN_SYMBOLS_DEFAULT,
@@ -894,6 +904,32 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
 
     cache = load_cache(cache_path)
+    latest_quarter = quarter_label(entries)
+    cached_quarters = sorted(
+        {str(entry.get("q")) for entry in cache.values() if isinstance(entry, dict) and entry.get("q")},
+        key=lambda label: datetime.strptime(label, "%d-%b-%Y") if label else datetime.min,
+    )
+    cached_latest = cached_quarters[-1] if cached_quarters else ""
+    if args.refresh_if_stale or args.force_latest:
+        print(
+            f"[ownership] freshness probe: upstream={latest_quarter or 'unknown'} "
+            f"cache={cached_latest or 'none'}",
+            flush=True,
+        )
+        if latest_quarter and latest_quarter != cached_latest:
+            try:
+                newer = datetime.strptime(latest_quarter, "%d-%b-%Y") > datetime.strptime(
+                    cached_latest or "01-Jan-1900", "%d-%b-%Y"
+                )
+            except ValueError:
+                newer = True
+            if newer:
+                print(
+                    f"[ownership] newer quarter {latest_quarter} detected; "
+                    "ignoring the stale XBRL cache",
+                    flush=True,
+                )
+                args.refresh = True
     print(
         f"[ownership] resolving promoter / FII / DII "
         f"(cache: {len(cache)} symbols, workers: {args.workers}, "
@@ -938,7 +974,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             f"only {len(rows)} usable symbols parsed (need >= {args.min_symbols})",
         )
 
-    quarter = quarter_label(entries)
+    quarter = latest_quarter or quarter_label(entries)
     pine = render_pine(
         rows=rows,
         quarter=quarter,
