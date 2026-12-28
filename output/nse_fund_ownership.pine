@@ -4,7 +4,7 @@
 // --------------------------------------------------------------------------
 // Source    : https://www.nseindia.com/api/corporate-share-holdings-master?index=equities
 // Quarter   : 30-Sep-2026  (latest quarterly filing per symbol)
-// Generated : 28-Dec-2026 10:59 IST
+// Generated : 28-Dec-2026 13:17 IST
 // Symbols   : 2367 with promoter data
 // Rebuild   : python scripts/gen_ownership.py
 //
@@ -32,7 +32,7 @@ symIn = input.string("", "Symbol override", tooltip="Leave blank to use the char
 
 // --------------------------- Constants ------------------------------------
 AS_OF = "30-Sep-2026"
-GENERATED_IST = "28-Dec-2026 10:59 IST"
+GENERATED_IST = "28-Dec-2026 13:17 IST"
 
 // --------------------- Table position / text size -------------------------
 tblPos = switch posIn

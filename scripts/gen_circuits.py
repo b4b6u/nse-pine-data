@@ -30,6 +30,9 @@ from typing import Dict, Iterable, List, Mapping, Sequence
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import symbol_universe  # noqa: E402
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -153,6 +156,40 @@ def parse_sec_list(csv_text: str) -> Dict[str, List[str]]:
         bands[normalise_band(row.get(band_key))].add(symbol)
 
     return {band: sorted(bands[band]) for band in BANDS}
+
+
+def merge_bands_with_universe(
+    bands: Mapping[str, Sequence[str]],
+    *,
+    previous_symbols: Mapping[str, str] | None = None,
+    extra_symbols: Sequence[str] = (),
+    master_symbols: Sequence[str] = (),
+    obv_symbols: Sequence[str] = (),
+) -> Dict[str, List[str]]:
+    """Never drop historical tickers; add new IPOs/OBV/historical symbols.
+
+    Previously cached symbols keep the band they already had.  Any symbol from
+    the NSE master lists, other pillar caches or OBV files that is not in the
+    current ``sec_list.csv`` is added as ``No Band`` so it is still covered.
+    """
+    merged: Dict[str, set[str]] = {band: set(bands.get(band, ())) for band in BANDS}
+    label_to_band = {label: band for band, label in BAND_LABELS.items()}
+    for symbol, label in (previous_symbols or {}).items():
+        norm = str(symbol).strip().upper()
+        if not norm or not SYMBOL_RE.match(norm):
+            continue
+        if any(norm in merged[band] for band in BANDS):
+            continue
+        band = label_to_band.get(str(label), "No Band")
+        merged[band].add(norm)
+    for symbol in list(extra_symbols) + list(master_symbols) + list(obv_symbols):
+        norm = str(symbol).strip().upper()
+        if not norm or not SYMBOL_RE.match(norm):
+            continue
+        if any(norm in merged[band] for band in BANDS):
+            continue
+        merged["No Band"].add(norm)
+    return {band: sorted(merged[band]) for band in BANDS}
 
 
 def build_chunks(symbols: Sequence[str], limit: int = MAX_CHUNK_CHARS) -> List[str]:
@@ -461,6 +498,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         help="do not rebuild output/nse_all_in_one.pine afterwards "
         "(default: rebuilt automatically when writing the default output)",
     )
+    parser.add_argument(
+        "--discover-universe",
+        action="store_true",
+        help="force live NSE master + IPO + OBV universe discovery "
+        "(automatic for the default output path)",
+    )
     parser.add_argument("--timeout", type=int, default=60, help="HTTP timeout (s)")
     parser.add_argument(
         "--min-symbols",
@@ -494,6 +537,54 @@ def main(argv: Iterable[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    cache_path = resolve_cache_path(args.cache, out_path)
+    production_discovery = (
+        args.discover_universe or Path(out_path).resolve() == DEFAULT_OUT.resolve()
+    )
+    if production_discovery:
+        previous: Dict[str, str] = {}
+        try:
+            old_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(old_payload, Mapping) and isinstance(old_payload.get("symbols"), Mapping):
+                previous = {
+                    str(symbol): str(label)
+                    for symbol, label in old_payload["symbols"].items()
+                }
+        except (OSError, ValueError):
+            previous = {}
+        master = None
+        try:
+            master = symbol_universe.fetch_nse_master(
+                timeout=(8, max(int(args.timeout), 30))
+            )
+            print(
+                f"[circuits] NSE master lists: {len(master['symbols'])} symbols, "
+                f"{len(master['recent_ipos'])} recent IPOs"
+            )
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            print(f"[circuits] WARNING: NSE master discovery failed ({exc})", file=sys.stderr)
+        universe = symbol_universe.discover_universe(master=master)
+        before = sum(len(bands[band]) for band in BANDS)
+        bands = merge_bands_with_universe(
+            bands,
+            previous_symbols=previous,
+            extra_symbols=universe["symbols"],
+        )
+        after = sum(len(bands[band]) for band in BANDS)
+        counts = universe.get("counts") or {}
+        print(
+            "[circuits] universe: "
+            f"nse={counts.get('nse_master', 0)}, "
+            f"ipos={counts.get('recent_ipos', 0)}, "
+            f"obv={counts.get('obv', 0)}, "
+            f"union={counts.get('union', 0)} "
+            f"(symbols {before} -> {after})"
+        )
+        try:
+            symbol_universe.save_universe_manifest(universe)
+        except OSError as exc:
+            print(f"[circuits] WARNING: cannot write universe manifest: {exc}", file=sys.stderr)
 
     chunks = {band: build_chunks(bands[band], args.chunk_size) for band in BANDS}
 
@@ -537,7 +628,6 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     write_atomic(out_path, pine)
 
-    cache_path = resolve_cache_path(args.cache, out_path)
     try:
         write_circuits_cache(cache_path, bands, generated)
         print(f"[circuits] wrote cache {cache_path} ({total} symbols)")

@@ -67,6 +67,9 @@ from typing import Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import symbol_universe  # noqa: E402
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -444,6 +447,9 @@ def load_history(path: Path) -> dict:
         "symbols": symbols,
         "sec_symbols": sorted(set(data.get("sec_symbols") or [])),
         "unheld": sorted(set(data.get("unheld") or [])),
+        "obv_symbols": sorted(set(data.get("obv_symbols") or [])),
+        "ipo_symbols": sorted(set(data.get("ipo_symbols") or [])),
+        "discovery": data.get("discovery") if isinstance(data.get("discovery"), dict) else {},
         "coverage": data.get("coverage") if isinstance(data.get("coverage"), dict) else {},
         "updated_ist": data.get("updated_ist") if isinstance(data.get("updated_ist"), str) else "",
     }
@@ -499,6 +505,9 @@ def save_history(path: Path, ledger: Mapping) -> None:
         "updated_ist": ledger.get("updated_ist") or "",
         "sec_symbols": sorted(set(ledger.get("sec_symbols") or [])),
         "unheld": sorted(set(ledger.get("unheld") or [])),
+        "obv_symbols": sorted(set(ledger.get("obv_symbols") or [])),
+        "ipo_symbols": sorted(set(ledger.get("ipo_symbols") or [])),
+        "discovery": dict(ledger.get("discovery") or {}),
     }
     try:
         write_atomic(path, json.dumps(payload, separators=(",", ":"), sort_keys=True))
@@ -691,7 +700,7 @@ def resolve_symbols(
     min_coverage: float = 0.98,
     history_path: Path | None = DEFAULT_HISTORY,
     backfill_min_months: int = 0,
-    limit: int = 0,
+    limit: int | None = None,
     target_month: str | None = None,
     scheme_flows_out: Path | None = None,
     scheme_flows_min_symbols: int = MIN_SYMBOLS_DEFAULT,
@@ -729,7 +738,7 @@ def resolve_symbols(
         pending = [
             symbol for symbol in all_symbols if not ledger["symbols"].get(symbol)
         ]
-    if limit and limit > 0:
+    if limit is not None and limit > 0:
         pending = pending[:limit]
     total = len(pending)
     attempted = 0
@@ -878,6 +887,90 @@ def resolve_symbols(
         "offered": total,
     }
     return stats, attempted
+
+
+def apply_universe_discovery(
+    ledger: dict,
+    *,
+    out_path: Path = DEFAULT_OUT,
+    timeout: int = REQUEST_TIMEOUT[1],
+    force: bool = False,
+    project_root: Path = PROJECT_ROOT,
+    master: Mapping | None = None,
+) -> Dict[str, object]:
+    """Union the ledger with NSE master lists, IPOs, historical keys and OBV.
+
+    Production runs (default ``output/nse_mf_count.pine`` or ``force``) refresh
+    the live NSE master lists.  Test runs with a custom output path stay
+    hermetic and only union the supplied ledger keys.
+    """
+    production = bool(force) or Path(out_path).resolve() == DEFAULT_OUT.resolve()
+    master_payload = master
+    if production and master_payload is None:
+        try:
+            master_payload = symbol_universe.fetch_nse_master(
+                timeout=(REQUEST_TIMEOUT[0], max(int(timeout), 30))
+            )
+            print(
+                f"[mf-count] NSE master lists: {len(master_payload['symbols'])} symbols, "
+                f"{len(master_payload['recent_ipos'])} recent IPOs"
+            )
+        except Exception as exc:  # noqa: BLE001 - discovery is best effort
+            master_payload = None
+            print(
+                f"[mf-count] WARNING: NSE master discovery failed ({exc}); "
+                "reusing stored universe",
+                file=sys.stderr,
+            )
+
+    existing = None
+    if not production:
+        existing = {
+            "mf_history": (
+                set(ledger.get("symbols") or {})
+                | set(ledger.get("unheld") or [])
+                | set(ledger.get("sec_symbols") or [])
+            )
+        }
+    universe = symbol_universe.discover_universe(
+        master=master_payload,
+        project_root=project_root,
+        existing=existing,
+    )
+    sec_union = (
+        set(ledger.get("sec_symbols") or [])
+        | set(universe["symbols"])
+        | set(ledger.get("symbols") or {})
+        | set(ledger.get("unheld") or [])
+    )
+    ledger["sec_symbols"] = sorted(
+        symbol for symbol in sec_union if symbol_universe.SYMBOL_RE.match(symbol)
+    )
+    ledger["obv_symbols"] = list(universe["obv_symbols"])
+    ledger["ipo_symbols"] = list(universe["recent_ipos"])
+    ledger["discovery"] = {
+        "generated_ist": universe.get("generated_ist"),
+        "counts": dict(universe.get("counts") or {}),
+        "recent_ipos": list(universe.get("recent_ipos") or []),
+        "obv_symbols": list(universe.get("obv_symbols") or []),
+        "new_symbols": list(universe.get("new_symbols") or []),
+        "master_ok": bool(master_payload),
+        "errors": dict(universe.get("errors") or {}),
+    }
+    if production:
+        try:
+            symbol_universe.save_universe_manifest(universe)
+        except OSError as exc:
+            print(f"[mf-count] WARNING: cannot write universe manifest: {exc}", file=sys.stderr)
+        counts = universe.get("counts") or {}
+        print(
+            "[mf-count] universe: "
+            f"nse={counts.get('nse_master', 0)}, "
+            f"ipos={counts.get('recent_ipos', 0)}, "
+            f"obv={counts.get('obv', 0)}, "
+            f"union={counts.get('union', 0)}"
+        )
+    return universe
 
 
 # --------------------------------------------------------------------------- #
@@ -1241,11 +1334,16 @@ def main(argv: Iterable[str] | None = None) -> int:
                         help="only re-fetch held ledger symbols with fewer than N "
                              "recorded months (e.g. 4 backfills the legacy-migrated "
                              "symbols missing Jul/Aug); 0 disables (default)")
-    parser.add_argument("--limit", type=int, default=0, help="only the first N symbols")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="optional smoke-test override: only the first N symbols "
+                             "(default: full universe, no cap)")
     parser.add_argument("--no-flush", action="store_true",
                         help="do not write the ledger while fetching")
     parser.add_argument("--refresh-sec", action="store_true",
-                        help="refresh sec_list.csv even if one is already stored")
+                        help="refresh the NSE master lists even if one is already stored")
+    parser.add_argument("--discover-universe", action="store_true",
+                        help="force live NSE master + IPO + OBV universe discovery "
+                             "(automatic for the default output path)")
     parser.add_argument(
         "--no-combined",
         action="store_true",
@@ -1292,7 +1390,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             targeted = select_backfill(entries, ledger, args.backfill_min_months)
             print(f"[mf-count] backfill (<{args.backfill_min_months} months): "
                   f"{len(targeted)} symbols targeted")
-        if args.limit:
+        if args.limit is not None and args.limit > 0:
             print(f"[mf-count] --limit applied: first {args.limit} targeted symbols")
 
         target_month: str | None = None
@@ -1362,11 +1460,21 @@ def main(argv: Iterable[str] | None = None) -> int:
                 f"{stats['pending']} pending means the source is still throttling this IP",
             )
 
+    discovery_info = apply_universe_discovery(
+        ledger,
+        out_path=out_path,
+        timeout=args.timeout,
+        force=args.refresh_sec or args.discover_universe,
+    )
     sec_symbols: List[str] = list(ledger.get("sec_symbols") or [])
-    if not sec_symbols or args.refresh_sec:
+    master_ok = bool((ledger.get("discovery") or {}).get("master_ok"))
+    if (not sec_symbols or args.refresh_sec) and not master_ok:
         try:
             sec_symbols = fetch_sec_symbols(timeout=max(args.timeout, 45))
-            ledger["sec_symbols"] = sec_symbols
+            ledger["sec_symbols"] = sorted(
+                set(sec_symbols) | set(ledger.get("sec_symbols") or [])
+            )
+            sec_symbols = ledger["sec_symbols"]
             print(f"[mf-count] NSE equity list: {len(sec_symbols)} symbols")
         except SourceUnavailable as exc:
             if not sec_symbols:

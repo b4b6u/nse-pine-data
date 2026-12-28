@@ -135,9 +135,16 @@ def ownership_rows(cache: dict) -> Tuple[List[Tuple[str, int, int, int]], str]:
         entry = cache.get(symbol)
         if not isinstance(entry, dict):
             continue
-        rows.append(
-            (symbol, _tenths(entry.get("p")), _tenths(entry.get("f")), _tenths(entry.get("d")))
-        )
+        if not gen_circuits.SYMBOL_RE.match(str(symbol).upper()):
+            continue
+        promoter = _tenths(entry.get("p"))
+        fii = _tenths(entry.get("f"))
+        dii = _tenths(entry.get("d"))
+        # Universe placeholders (no filing yet) have all-null fields: skip them
+        # so the Pine bundle only embeds symbols with real shareholding data.
+        if promoter < 0 and fii < 0 and dii < 0:
+            continue
+        rows.append((symbol, promoter, fii, dii))
         if entry.get("q"):
             quarters[str(entry["q"])] += 1
     quarter = quarters.most_common(1)[0][0] if quarters else ""
@@ -192,6 +199,12 @@ def encode_own_field(entry: dict) -> str:
     return "".join(pairs)
 
 
+def _has_real_ownership(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return any(_tenths(entry.get(key)) >= 0 for key in ("p", "f", "d"))
+
+
 def build_unified_records(
     bands: Dict[str, List[str]], mf_ledger: dict, months: Sequence[str], own_cache: dict
 ) -> List[str]:
@@ -201,7 +214,13 @@ def build_unified_records(
         for symbol in bands.get(label, []):
             band_of[symbol.upper()] = BAND_CODES[label]
     mf_symbols = mf_ledger.get("symbols") or {}
-    universe = sorted(set(band_of) | set(mf_symbols) | set(own_cache))
+    own_symbols = {
+        str(symbol).upper()
+        for symbol, entry in own_cache.items()
+        if _has_real_ownership(entry)
+    }
+    own_by_symbol = {str(symbol).upper(): entry for symbol, entry in own_cache.items()}
+    universe = sorted(set(band_of) | set(mf_symbols) | own_symbols)
     records: List[str] = []
     for symbol in universe:
         if ";" in symbol or "|" in symbol:
@@ -211,8 +230,8 @@ def build_unified_records(
             fields.append(encode_mf_field(mf_symbols[symbol], months))
         else:
             fields.append("")
-        entry = own_cache.get(symbol)
-        fields.append(encode_own_field(entry) if isinstance(entry, dict) else "")
+        entry = own_by_symbol.get(symbol)
+        fields.append(encode_own_field(entry) if symbol in own_symbols and isinstance(entry, dict) else "")
         while fields and fields[-1] == "":
             fields.pop()
         records.append(symbol if not fields else symbol + "|" + "|".join(fields))

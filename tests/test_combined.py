@@ -393,9 +393,10 @@ def test_unified_round_trip_full_parity_with_real_caches():
             ]
             if decoded["mf"] != expected_mf:
                 mismatches.append(f"{symbol}: MF {decoded['mf']} != {expected_mf}")
-        # Ownership tenths (-1 = not reported).
+        # Ownership tenths (-1 = not reported).  Universe placeholders (no
+        # filing yet: p/f/d all null) carry no OWN field.
         entry = own_cache.get(symbol)
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not gen_combined._has_real_ownership(entry):
             if decoded["own"] is not None:
                 mismatches.append(f"{symbol}: unexpected OWN field")
         else:

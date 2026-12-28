@@ -39,6 +39,9 @@ from xml.etree import ElementTree as ET
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import symbol_universe  # noqa: E402
+
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -443,6 +446,85 @@ def save_cache(path: Path, cache: Mapping[str, dict]) -> None:
         print(f"[ownership] WARNING: cannot write cache {path}: {exc}", file=sys.stderr)
 
 
+def apply_universe_placeholders(
+    cache: dict,
+    *,
+    entries: Mapping[str, dict],
+    out_path: Path = DEFAULT_OUT,
+    force: bool = False,
+    timeout: int = 60,
+    project_root: Path = PROJECT_ROOT,
+    master: Mapping | None = None,
+) -> Dict[str, object]:
+    """Keep every active NSE + IPO + historical + OBV symbol in ``shp_cache``.
+
+    Symbols without a filing yet get a null placeholder so the cache records the
+    full universe while the Pine/output renderers skip placeholder rows.  Existing
+    historical entries are never dropped.
+    """
+    production = bool(force) or Path(out_path).resolve() == DEFAULT_OUT.resolve()
+    master_payload = master
+    if production and master_payload is None:
+        try:
+            master_payload = symbol_universe.fetch_nse_master(
+                timeout=(8, max(int(timeout), 30))
+            )
+            print(
+                f"[ownership] NSE master lists: {len(master_payload['symbols'])} symbols, "
+                f"{len(master_payload['recent_ipos'])} recent IPOs"
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort discovery
+            master_payload = None
+            print(
+                f"[ownership] WARNING: NSE master discovery failed ({exc}); "
+                "reusing cached universe",
+                file=sys.stderr,
+            )
+    existing = None
+    if not production:
+        existing = {"shp": set(cache.keys()) | set(entries.keys())}
+    universe = symbol_universe.discover_universe(
+        master=master_payload,
+        project_root=project_root,
+        existing=existing,
+    )
+    union = (
+        set(universe["symbols"])
+        | {str(s).upper() for s in cache.keys()}
+        | {str(s).upper() for s in entries.keys()}
+    )
+    added = 0
+    for symbol in sorted(union):
+        norm = str(symbol).strip().upper()
+        if not norm or not SYMBOL_RE.match(norm) or norm in cache:
+            continue
+        cache[norm] = {
+            "u": "",
+            "q": "",
+            "p": None,
+            "f": None,
+            "d": None,
+            "b": None,
+            "status": "pending",
+        }
+        added += 1
+    if production:
+        try:
+            symbol_universe.save_universe_manifest(universe)
+        except OSError as exc:
+            print(f"[ownership] WARNING: cannot write universe manifest: {exc}", file=sys.stderr)
+        counts = universe.get("counts") or {}
+        print(
+            "[ownership] universe: "
+            f"nse={counts.get('nse_master', 0)}, "
+            f"ipos={counts.get('recent_ipos', 0)}, "
+            f"obv={counts.get('obv', 0)}, "
+            f"union={counts.get('union', 0)} "
+            f"(+{added} pending placeholder(s))"
+        )
+    return universe
+
+
 # --------------------------------------------------------------------------- #
 # Data assembly
 # --------------------------------------------------------------------------- #
@@ -816,7 +898,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--attempts", type=int, default=5, help="download attempts per filing"
     )
     parser.add_argument(
-        "--limit", type=int, default=0, help="only process the first N symbols (0 = all)"
+        "--limit", type=int, default=None,
+        help="optional smoke-test override: only process the first N symbols "
+        "(default: full universe, no cap)",
+    )
+    parser.add_argument(
+        "--discover-universe",
+        action="store_true",
+        help="force live NSE master + IPO + OBV universe discovery "
+        "(automatic for the default output path)",
     )
     parser.add_argument("--refresh", action="store_true", help="ignore the XBRL cache")
     parser.add_argument(
@@ -890,7 +980,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     entries = parse_master(records)
     print(f"[ownership] filing index: {len(records)} records, {len(entries)} symbols")
 
-    if args.limit and args.limit > 0:
+    if args.limit is not None and args.limit > 0:
         keep = sorted(entries)[: args.limit]
         entries = {symbol: entries[symbol] for symbol in keep}
         print(f"[ownership] --limit applied: only {len(entries)} symbols")
@@ -930,6 +1020,13 @@ def main(argv: Iterable[str] | None = None) -> int:
                     flush=True,
                 )
                 args.refresh = True
+    apply_universe_placeholders(
+        cache,
+        entries=entries,
+        out_path=out_path,
+        force=args.discover_universe,
+        timeout=args.timeout,
+    )
     print(
         f"[ownership] resolving promoter / FII / DII "
         f"(cache: {len(cache)} symbols, workers: {args.workers}, "

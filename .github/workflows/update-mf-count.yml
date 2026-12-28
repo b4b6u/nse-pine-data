@@ -33,6 +33,10 @@ on:
         required: false
         default: false
         type: boolean
+      target:
+        description: "Target dataset (mf)"
+        required: false
+        default: "mf"
 
 permissions:
   contents: write
@@ -88,6 +92,8 @@ jobs:
           INPUT_FORCE: ${{ inputs.force_refresh }}
           INPUT_TARGET_MONTH: ${{ inputs.target_month }}
         run: |
+          # The ledger flushes atomically every 10 symbols, so a full-universe
+          # run is resumable across job windows; optional limit is smoke-test only.
           ARGS=(--workers "${INPUT_WORKERS:-2}" --attempts 2 --max-passes 3 --refresh-if-stale --scheme-flows-out data/mf_scheme_flows.json)
           python -u scripts/gen_mf_count.py --help >/dev/null  # sanity: CLI present
           if [ "$INPUT_FORCE" = "true" ]; then
@@ -169,9 +175,25 @@ jobs:
             echo "combined_ok=false" >> "$GITHUB_OUTPUT"
           fi
 
+          # 4. Final gate: every output must pass --target all before any commit.
+          if python scripts/validate_outputs.py --target all --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
+            echo "all_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::validate_outputs --target all failed; restoring outputs."
+            git checkout -- output/nse_mf_count.pine output/nse_fund_ownership.pine output/nse_circuit_limit.pine output/nse_all_in_one.pine || true
+            echo "all_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
           if [ "$FETCH_OUTCOME" != "success" ]; then
             echo "## ⚠️ MF fetcher exited non-zero (outcome: $FETCH_OUTCOME); salvaged any valid ledger progress above." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Abort on validation failure
+        if: steps.protect.outputs.data_ok != 'true' || steps.protect.outputs.flows_ok != 'true' || steps.protect.outputs.pine_ok != 'true' || steps.protect.outputs.combined_ok != 'true' || steps.protect.outputs.all_ok != 'true'
+        shell: bash
+        run: |
+          echo "::error::Validation failed (data_ok=${{ steps.protect.outputs.data_ok }}, flows_ok=${{ steps.protect.outputs.flows_ok }}, pine_ok=${{ steps.protect.outputs.pine_ok }}, combined_ok=${{ steps.protect.outputs.combined_ok }}, all_ok=${{ steps.protect.outputs.all_ok }})."
+          exit 1
 
       - name: Run tests
         env:
@@ -183,35 +205,30 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CHANGED=$(git status --porcelain -- data/mf_history.json data/mf_scheme_flows.json data/failed_symbols.json output/nse_mf_count.pine output/nse_all_in_one.pine)
+          CHANGED=$(git status --porcelain -- data/mf_history.json data/mf_scheme_flows.json data/failed_symbols.json data/universe_cache.json output/nse_mf_count.pine output/nse_all_in_one.pine)
           if [ -z "$CHANGED" ]; then
             echo "No changes to data/mf_history.json, data/mf_scheme_flows.json, MF Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          git fetch origin main || true
           git add data/mf_history.json output/nse_mf_count.pine output/nse_all_in_one.pine
           [ -f data/mf_scheme_flows.json ] && git add data/mf_scheme_flows.json
           [ -f data/failed_symbols.json ] && git add data/failed_symbols.json
+          [ -f data/universe_cache.json ] && git add data/universe_cache.json
           if git diff --cached --quiet; then
             echo "Nothing staged after git add; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(mf): update MF scheme-count ledger and Pine ($IST) [skip ci]"
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             if git pull --rebase --autostash origin main && git push origin HEAD:main; then
               exit 0
             fi
             echo "Push attempt $attempt failed; retrying..." >&2
             sleep 10
           done
-          echo "Failed to push after 3 attempts." >&2
-          exit 1
-
-      - name: Fail on validation failure
-        if: steps.protect.outputs.pine_ok != 'true' || steps.protect.outputs.combined_ok != 'true' || steps.protect.outputs.flows_ok != 'true'
-        shell: bash
-        run: |
-          echo "::error::Validation failed (pine_ok=${{ steps.protect.outputs.pine_ok }}, combined_ok=${{ steps.protect.outputs.combined_ok }}, flows_ok=${{ steps.protect.outputs.flows_ok }})."
+          echo "Failed to push after 5 attempts." >&2
           exit 1
 
       - name: Upload diagnostics on failure

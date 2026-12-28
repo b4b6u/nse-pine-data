@@ -16,7 +16,7 @@ on:
         required: false
         default: ""
       limit:
-        description: "Only process the first N symbols (0 = all)"
+        description: "Only process the first N symbols (0 = full universe)"
         required: false
         default: "0"
       workers:
@@ -28,6 +28,10 @@ on:
         required: false
         default: false
         type: boolean
+      target:
+        description: "Target dataset (ownership)"
+        required: false
+        default: "ownership"
 
 permissions:
   contents: write
@@ -40,7 +44,7 @@ jobs:
   update:
     name: Fetch shareholding patterns and regenerate Pine
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -122,19 +126,27 @@ jobs:
             echo "pine_ok=false" >> "$GITHUB_OUTPUT"
           fi
           # Rebuild the All-in-One bundle offline from the (possibly
-          # salvaged) caches; keep it only if the combined gate passes.
-          if python scripts/gen_combined.py && python scripts/validate_outputs.py --target combined --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
+          # salvaged) caches; keep it only if every output gate passes.
+          if python scripts/gen_combined.py && python scripts/validate_outputs.py --target all --markdown-summary >> "$GITHUB_STEP_SUMMARY"; then
             echo "combined_ok=true" >> "$GITHUB_OUTPUT"
+            echo "all_ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::All-in-One bundle failed to rebuild/validate; restoring the previous good file."
+            echo "::warning::All-in-One bundle or --target all validation failed; restoring the previous good file."
             echo "## ⚠️ All-in-One Pine failed rebuild/validation — previous good output restored" >> "$GITHUB_STEP_SUMMARY"
-            git checkout -- output/nse_all_in_one.pine
+            git checkout -- output/nse_all_in_one.pine || true
             echo "combined_ok=false" >> "$GITHUB_OUTPUT"
+            echo "all_ok=false" >> "$GITHUB_OUTPUT"
           fi
-
           if [ "$FETCH_OUTCOME" != "success" ]; then
             echo "## ⚠️ Ownership fetcher exited non-zero (outcome: $FETCH_OUTCOME); salvaged any valid cache progress above." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Abort on validation failure
+        if: steps.protect.outputs.data_ok != 'true' || steps.protect.outputs.pine_ok != 'true' || steps.protect.outputs.combined_ok != 'true' || steps.protect.outputs.all_ok != 'true'
+        shell: bash
+        run: |
+          echo "::error::Validation failed (data_ok=${{ steps.protect.outputs.data_ok }}, pine_ok=${{ steps.protect.outputs.pine_ok }}, combined_ok=${{ steps.protect.outputs.combined_ok }}, all_ok=${{ steps.protect.outputs.all_ok }})."
+          exit 1
 
       - name: Run tests
         env:
@@ -146,33 +158,28 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CHANGED=$(git status --porcelain -- data/shp_cache.json output/nse_fund_ownership.pine output/nse_all_in_one.pine)
+          CHANGED=$(git status --porcelain -- data/shp_cache.json data/universe_cache.json output/nse_fund_ownership.pine output/nse_all_in_one.pine)
           if [ -z "$CHANGED" ]; then
             echo "No changes to data/shp_cache.json, ownership Pine, or All-in-One Pine; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          git fetch origin main || true
           git add data/shp_cache.json output/nse_fund_ownership.pine output/nse_all_in_one.pine
+          [ -f data/universe_cache.json ] && git add data/universe_cache.json
           if git diff --cached --quiet; then
             echo "Nothing staged after git add; nothing to commit." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           IST=$(TZ=Asia/Kolkata date +"%d-%b-%Y %H:%M IST")
           git commit -m "chore(ownership): update shareholding cache and Pine ($IST) [skip ci]"
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             if git pull --rebase --autostash origin main && git push origin HEAD:main; then
               exit 0
             fi
             echo "Push attempt $attempt failed; retrying..." >&2
             sleep 10
           done
-          echo "Failed to push after 3 attempts." >&2
-          exit 1
-
-      - name: Fail on validation failure
-        if: steps.protect.outputs.pine_ok != 'true' || steps.protect.outputs.combined_ok != 'true'
-        shell: bash
-        run: |
-          echo "::error::Validation failed (pine_ok=${{ steps.protect.outputs.pine_ok }}, combined_ok=${{ steps.protect.outputs.combined_ok }})."
+          echo "Failed to push after 5 attempts." >&2
           exit 1
 
       - name: Upload diagnostics on failure

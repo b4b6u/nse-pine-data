@@ -595,7 +595,13 @@ def fetch_detail(
         else:
             last_error = f"detail HTTP {resp.status_code}"
         if attempt < attempts:
-            time.sleep(COOLDOWN_STEPS[min(attempt - 1, len(COOLDOWN_STEPS) - 1)])
+            cooldown = COOLDOWN_STEPS[min(attempt - 1, len(COOLDOWN_STEPS) - 1)]
+            print(
+                f"[mf-flows] {symbol}: {last_error}; cooling down {cooldown}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(cooldown)
     raise SourceUnavailable(f"{symbol}: {last_error or 'detail fetch failed'}")
 
 
@@ -605,8 +611,14 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel workers")
     parser.add_argument("--attempts", type=int, default=2, help="retry attempts per stock")
     parser.add_argument("--min-symbols", type=int, default=MIN_SYMBOLS_DEFAULT, help="validation floor")
-    parser.add_argument("--limit", type=int, default=0, help="only fetch first N symbols")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="optional smoke-test override: only fetch first N symbols "
+                             "(default: full universe, no cap)")
     parser.add_argument("--refresh", action="store_true", help="re-fetch symbols already in output")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="only retry symbols listed in the retry queue")
+    parser.add_argument("--retry-queue", default=str(PROJECT_ROOT / "data" / "failed_symbols.json"),
+                        help="path for the shared failed-symbol retry queue")
     parser.add_argument("--validate-only", action="store_true", help="validate existing JSON without network")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -631,7 +643,20 @@ def main(argv: Iterable[str] | None = None) -> int:
         session.close()
 
     pending = list(entries) if args.refresh else [s for s in entries if s not in ledger["symbols"]]
-    if args.limit and args.limit > 0:
+    if args.retry_failed:
+        queued = set()
+        try:
+            raw_queue = json.loads(Path(args.retry_queue).read_text(encoding="utf-8"))
+            queued = {
+                str(symbol).upper()
+                for symbol in ((raw_queue.get("symbols") or {}) if isinstance(raw_queue, dict) else {})
+                if SYMBOL_RE.match(str(symbol).upper())
+            }
+        except (OSError, ValueError):
+            queued = set()
+        if queued:
+            pending = [symbol for symbol in list(entries) if symbol in queued]
+    if args.limit is not None and args.limit > 0:
         pending = pending[: args.limit]
     print(f"[mf-flows] fetching {len(pending)}/{len(entries)} symbols (workers={args.workers})", flush=True)
 
